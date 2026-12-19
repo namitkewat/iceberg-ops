@@ -16,7 +16,9 @@ concurrency:
 jobs:
   gates:
     name: Quality gates
-    uses: ./.github/workflows/ci.yml
+    # A job-level reusable workflow is read from the tagged commit, not
+    # from the runner's workspace, so the relative form is safe here.
+    uses: ./.github/workflows/ci.yml  # zizmor: ignore[self-repository]
     permissions:
       contents: read
 
@@ -64,11 +66,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install build tooling (pinned)
-        run: python -m pip install "build==1.6.1" "twine==7.0.0" "check-wheel-contents==0.6.3" "packaging>=24.2"
+      # Every tool, the build backend and their dependencies are pinned
+      # by hash; the build then runs without isolation so nothing else is
+      # downloaded while the distributions are made.
+      - name: Install build tooling (hash-pinned)
+        run: python -m pip install --require-hashes -r .github/requirements/release-build.txt
 
       - name: Build sdist and wheel
-        run: python -m build
+        run: python -m build --no-isolation
 
       - name: Tag must match the built version
         env:

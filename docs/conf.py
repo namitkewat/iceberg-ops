@@ -37,9 +37,10 @@ extensions = [
     "sphinx_copybutton",
     "myst_parser",
     "sphinxext.opengraph",
-    # Writes llms.txt and llms-full.txt: a plain-text index of the site and
-    # the full text of every page, at the site root.
-    "sphinx_llms_txt",
+    # Writes llms.txt and llms-full.txt (a plain-text index of the site and
+    # the full text of every page, at the site root) plus a Markdown copy
+    # of each page next to its HTML.
+    "sphinx_llm.txt",
 ]
 
 # Napoleon settings (NumPy-style docstrings).
@@ -130,8 +131,19 @@ copybutton_prompt_is_regexp = True
 # MyST (CHANGELOG.md is included through docs/changelog.rst).
 myst_heading_anchors = 3
 
-# llms.txt: the summary line is the package's PyPI summary.
-llms_txt_summary = _PYPROJECT["project"]["description"]
+# llms.txt: the description line is the package's PyPI summary. The full
+# text file is opt-in. The extension can also ask a language-model service
+# to summarise each page; that stays off, so the build sends nothing out.
+llms_txt_description = _PYPROJECT["project"]["description"]
+llms_txt_full_build = True
+llms_txt_summary_enabled = False
+# One Markdown file per page (``page.html.md``), not two.
+llms_txt_suffix_mode = "append"
+# Two docutils nodes have no Markdown form: the ``*`` keyword-only marker
+# in signatures (abbreviation) and the type in a ``name : type`` definition
+# (classifier). Their text is kept as inline code. Any other unknown node
+# still warns, and the build treats warnings as errors.
+llms_txt_suppress_unknown_node_warnings = ["abbreviation", "classifier"]
 
 # Source / build settings.
 source_suffix = {".rst": "restructuredtext", ".md": "markdown"}

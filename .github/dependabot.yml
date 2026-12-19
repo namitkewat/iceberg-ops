@@ -29,9 +29,22 @@ updates:
           - "sphinx*"
           - "sphinx-click"
           - "sphinxext-opengraph"
-          - "sphinx-llms-txt"
+          - "sphinx-llm"
           - "sphinx-copybutton"
           - "furo"
           - "myst-parser"
     labels: ["dependencies"]
     open-pull-requests-limit: 5
+
+  # Hash-pinned build and verification tools for the release and package
+  # jobs (release-build.in -> release-build.txt).
+  - package-ecosystem: "pip"
+    directory: "/.github/requirements"
+    schedule:
+      interval: "monthly"
+    cooldown:
+      default-days: 7
+    groups:
+      release-build:
+        patterns: ["*"]
+    labels: ["dependencies", "ci"]

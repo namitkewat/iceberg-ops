@@ -31,7 +31,8 @@ iceberg_ops/
 tests/             pytest suite; tests/conftest.py holds the catalog fixtures,
                    tests/migrations/ holds migration files used by the tests
 docs/              Sphinx site; docs/api/*.rst are automodule pages
-.github/workflows/ ci.yml (gates), release.yml (tag-driven), docs.yml (Pages)
+.github/workflows/ ci.yml (gates), release.yml (tag-driven), docs.yml (Pages),
+                   canary.yml (weekly run with the dev-tool caps lifted)
 .github/scripts/   check_dist.py: verifies the built sdist and wheel
 ```
 
@@ -86,13 +87,14 @@ sphinx-build -W --keep-going -b html docs docs/_build/html
 When packaging changes, the CI package job runs:
 
 ```bash
-python -m build
+python -m pip install --require-hashes -r .github/requirements/release-build.txt
+python -m build --no-isolation
 twine check --strict dist/*
 check-wheel-contents dist/*.whl
 python .github/scripts/check_dist.py dist
 ```
 
-CI runs the tests on Python 3.12, 3.13 and 3.14 (Ubuntu), Python 3.12
+CI runs the tests on Python 3.12 to 3.15 (Ubuntu), Python 3.12
 (Windows), and once at the lowest declared dependency versions. Ruff and
 mypy settings live in `pyproject.toml`.
 

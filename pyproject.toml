@@ -78,7 +78,8 @@ polaris = ["pyiceberg>=0.12.0,<0.13", "requests>=2.33.0", "urllib3>=2.8.0"]
 transforms = ["pyiceberg[pyiceberg-core]>=0.12.0,<0.13"]
 # Documentation site (Sphinx + Furo). sphinx-click renders the CLI reference
 # from the Click commands, myst-parser includes CHANGELOG.md, and
-# sphinx-llms-txt writes plain-text indexes (llms.txt, llms-full.txt).
+# sphinx-llm writes the plain-text indexes (llms.txt, llms-full.txt) and
+# a Markdown copy of each page.
 docs = [
     "sphinx>=9.1,<10",
     "furo>=2025.12.19",
@@ -87,7 +88,7 @@ docs = [
     "myst-parser>=5.0,<6",
     "sphinx-copybutton>=0.5.2,<0.6",
     "sphinxext-opengraph>=0.13,<0.14",
-    "sphinx-llms-txt>=0.7,<0.9",
+    "sphinx-llm>=1.2,<2",
 ]
 # Development: test runner, linters, and the runtime extras the test suite
 # exercises. Tool versions are capped by minor so upgrades arrive as
@@ -95,7 +96,7 @@ docs = [
 dev = [
     "pytest>=9.0.3,<10",
     "ruff>=0.17.4,<0.18",
-    "mypy>=2.4.1,<2.5",
+    "mypy>=2.5.0,<2.6",
     "pyiceberg[sql-sqlite,pyiceberg-core]>=0.12.0,<0.13",
     "requests>=2.33.0",
 ]

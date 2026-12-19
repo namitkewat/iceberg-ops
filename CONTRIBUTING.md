@@ -23,12 +23,12 @@ python -m venv .venv
 pip install -e ".[dev]"     # add ",docs" to build the documentation
 ```
 
-Optional: `pip install pre-commit && pre-commit install` runs the same ruff
-version as CI on every commit.
+Optional: `pip install pre-commit && pre-commit install` runs ruff and the
+workflow linter (zizmor) on every commit, at the versions CI uses.
 
 ## The gates
 
-CI runs these on every pull request: tests on Python 3.12, 3.13 and 3.14
+CI runs these on every pull request: tests on Python 3.12 to 3.15
 (Ubuntu) and Python 3.12 (Windows), plus a run at the lowest declared
 dependency versions. Run them locally before you push:
 
@@ -40,8 +40,10 @@ pytest -W error::DeprecationWarning
 sphinx-build -W --keep-going -b html docs docs/_build/html   # needs .[docs]
 ```
 
-CI also builds the sdist and wheel and checks them with
-`python .github/scripts/check_dist.py dist`.
+CI also lints the GitHub Actions workflows with zizmor
+(`zizmor --offline .github/`), and builds the sdist and wheel from
+hash-pinned build tools (`.github/requirements/release-build.txt`) and
+checks them with `python .github/scripts/check_dist.py dist`.
 
 ## Conventions
 

@@ -137,6 +137,18 @@ def test_pre_commit_ruff_matches_dev_pin(project: dict) -> None:
     assert ruff.specifier.contains(f"{rev.group(1)}.99"), (rev.group(1), str(ruff.specifier))
 
 
+def test_pre_commit_zizmor_matches_ci_pin() -> None:
+    """The pre-commit zizmor hook runs the version the CI job installs."""
+    cfg = ROOT / ".pre-commit-config.yaml"
+    workflow = ROOT / ".github" / "workflows" / "ci.yml"
+    if not cfg.exists() or not workflow.exists():  # not shipped in the sdist
+        pytest.skip("no pre-commit config or CI workflow in this tree")
+    rev = re.search(r"zizmor-pre-commit\s+rev:\s*v(\S+)", cfg.read_text(encoding="utf-8"))
+    pin = re.search(r'"zizmor==([^"]+)"', workflow.read_text(encoding="utf-8"))
+    assert rev is not None and pin is not None
+    assert rev.group(1) == pin.group(1)
+
+
 def test_changelog_has_section_for_final_version() -> None:
     """A final version has the ``## [X.Y.Z]`` section the release notes come from."""
     version = iceberg_ops.__version__
@@ -200,6 +212,42 @@ def test_release_requires_tagged_commit_on_main(release_jobs: dict) -> None:
     assert len(guard) == 1, guard
     assert "origin/main" in build[guard[0]]["run"]
     assert checkout < guard[0] < _step_index(build, "Build sdist and wheel")
+
+
+CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+BUILD_REQUIREMENTS = ROOT / ".github" / "requirements" / "release-build.txt"
+
+
+@pytest.mark.parametrize(
+    ("workflow", "job"), [(RELEASE_WORKFLOW, "build"), (CI_WORKFLOW, "package")]
+)
+def test_distributions_are_built_from_hash_pinned_tooling(workflow: Path, job: str) -> None:
+    """The build tools come from the hashed lock and the build downloads nothing."""
+    if not workflow.exists():  # not shipped in the sdist
+        pytest.skip(f"no {workflow.name} in this tree")
+    steps = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"][job]["steps"]
+    install = _steps_running(steps, "--require-hashes -r .github/requirements/release-build.txt")
+    build = _steps_running(steps, "python -m build")
+    assert len(install) == 1 and len(build) == 1, (install, build)
+    assert install[0] < build[0]
+    assert "--no-isolation" in steps[build[0]]["run"]
+    # No other step installs build tooling from an unhashed requirement.
+    assert _steps_running(steps, 'pip install "build') == []
+
+
+def test_build_lock_pins_the_declared_backend(project: dict) -> None:
+    """The hashed lock holds a build backend that ``[build-system]`` accepts."""
+    if not BUILD_REQUIREMENTS.exists():  # not shipped in the sdist
+        pytest.skip("no .github/requirements/release-build.txt in this tree")
+    lock = BUILD_REQUIREMENTS.read_text(encoding="utf-8")
+    pinned = re.search(r"^hatchling==(\S+)", lock, flags=re.MULTILINE)
+    assert pinned is not None, "hatchling is not pinned in the build lock"
+    (requirement,) = [Requirement(r) for r in project["build-system"]["requires"]]
+    assert requirement.name == "hatchling"
+    assert requirement.specifier.contains(pinned.group(1))
+    # Every requirement line carries at least one hash.
+    entries = [e for e in re.split(r"\n(?=\S)", lock) if e.strip() and not e.startswith("#")]
+    assert entries and all("--hash=sha256:" in e for e in entries)
 
 
 # ---------------------------------------------------------------------------

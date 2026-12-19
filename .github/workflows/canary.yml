@@ -1,0 +1,45 @@
+name: Canary
+
+# Runs the gates with the dev-tool caps lifted, so a new ruff, mypy,
+# pytest, Click or PyArrow release that breaks the project is seen here
+# before it reaches a pull request. Not part of the pull-request checks.
+on:
+  schedule:
+    - cron: "47 6 * * 1"  # weekly, after the scheduled CI run
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canary-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  canary:
+    name: Newest tools, Python ${{ matrix.python-version }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.14", "3.15"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install, then lift the dev-tool caps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pip install --upgrade ruff mypy pytest click pyarrow
+      - name: Gates on newest tools
+        run: |
+          ruff check .
+          ruff format --check .
+          mypy iceberg_ops/
+          pytest -W error::DeprecationWarning

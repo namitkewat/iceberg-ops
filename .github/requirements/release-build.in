@@ -1,0 +1,12 @@
+# Build and verification tools for the release and package jobs.
+# Compile with:
+#   uv pip compile --universal --generate-hashes --python-version 3.12 \
+#     .github/requirements/release-build.in -o .github/requirements/release-build.txt
+build==1.6.1
+twine==7.0.0
+check-wheel-contents==0.6.3
+packaging>=24.2
+# The build backend: installed here, hash-checked, and used with
+# `python -m build --no-isolation` so no unhashed download happens during
+# the build. Keep in step with [build-system] in pyproject.toml.
+hatchling>=1.27

@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    - cron: "17 6 * * 1"  # weekly canary: newest deps inside the declared ranges
+    - cron: "17 6 * * 1"  # weekly: newest dependencies inside the declared ranges
   workflow_dispatch:
   workflow_call:  # release.yml reuses these gates
 
@@ -41,6 +41,23 @@ jobs:
       - name: mypy
         run: mypy iceberg_ops/
 
+  workflows:
+    name: Workflow lint (zizmor)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install zizmor (pinned)
+        run: python -m pip install "zizmor==1.33.1"
+      - name: zizmor (offline audits)
+        run: zizmor --offline --no-progress .github/
+
   tests:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
@@ -48,7 +65,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04]
-        python-version: ["3.12", "3.13", "3.14"]
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
         include:
           - os: windows-2025
             python-version: "3.12"
@@ -122,10 +139,11 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
-      - name: Install build tooling
-        run: python -m pip install "build==1.6.1" "twine==7.0.0" "check-wheel-contents==0.6.3" "packaging>=24.2"
+      # The same hash-pinned tooling and no-isolation build as release.yml.
+      - name: Install build tooling (hash-pinned)
+        run: python -m pip install --require-hashes -r .github/requirements/release-build.txt
       - name: Build sdist and wheel
-        run: python -m build
+        run: python -m build --no-isolation
       - name: Verify distributions
         run: |
           twine check --strict dist/*
@@ -151,38 +169,3 @@ jobs:
           # ... and never inside site-packages.
           purelib="$("${bin}/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
           test ! -e "${purelib}/local_data"
-
-  canary:
-    name: Canary (newest tools, Python ${{ matrix.python-version }})
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
-    continue-on-error: ${{ matrix.experimental }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - python-version: "3.14"
-            experimental: false
-          - python-version: "3.15"
-            experimental: true
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: ${{ matrix.python-version }}
-          allow-prereleases: true
-      - name: Install, then lift the dev-tool caps
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-          pip install --upgrade ruff mypy pytest click pyarrow
-      - name: Gates on newest tools
-        run: |
-          ruff check .
-          ruff format --check .
-          mypy iceberg_ops/
-          pytest -W error::DeprecationWarning
