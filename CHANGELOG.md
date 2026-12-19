@@ -7,6 +7,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `rollback --dry-run` and `stamp --dry-run`
+  (`MigrationRunner.rollback(dry_run=True)` / `stamp(dry_run=True)`):
+  list the versions that would be rolled back or stamped and change
+  nothing.
+- Data migration: a run holds a lock file next to its checkpoint
+  (`<checkpoint>.lock`), so a second run on the same checkpoint (an
+  overlapping schedule, an orchestrator retry) raises `CheckpointError`
+  instead of writing every remaining batch twice. A killed process
+  leaves the lock behind; remove it with `CheckpointStore.break_lock()`
+  or `migrate-data --force-unlock`.
+- `run-policies --allow-insecure-http` and
+  `PolarisClient(allow_insecure_http=True)` (see Changed).
+
+### Changed
+
+- `expire_snapshots` works out retention per branch, as Iceberg does:
+  the newest `min_snapshots` are counted back from each branch head,
+  and a branch's own retention settings take precedence. Snapshots no
+  branch reaches any more (left behind by a rollback) no longer use up
+  `min_snapshots`; they expire once they are older than
+  `max_age_hours`. The commit asserts that no branch or tag moved since
+  the snapshots were chosen and chooses again if one did.
+- `compact_small_files_streaming` refuses a table that has delete files
+  or deletion vectors (`NotImplementedError`); the docs only said not
+  to run it there. A partition qualifies when it has `min_file_count`
+  small files that an earlier compaction did not write.
+- `run-policies` needs `--yes` for a real run (or `--dry-run`), and a
+  `--polaris-url` that is not `https` is refused for a non-local host
+  unless `--allow-insecure-http` is given. `PolarisClient` raises
+  `ValueError` for such a URL unless `allow_insecure_http=True`.
+- `run-policies` exits 2 when a policy could not be read, instead of
+  reporting "nothing to do".
+- `DataMigrator.verify(method="sample")` also compares the total row
+  counts; `source_count` / `dest_count` now hold those totals.
+- A destination column that is required (NOT NULL) and has no source
+  column is rejected when the plan is built, for
+  `on_missing_in_source="null"` and `"skip"`. It used to fail at the
+  first write, after the pre-flight schema changes.
+- `table_health_report` counts data files only, and an error while
+  listing the files is raised instead of being reported as an empty
+  table.
+- `iceberg_ops.testing.FakeSession` accepts and records the `auth` and
+  `allow_redirects` arguments.
+
+### Fixed
+
+- Data migration: resuming after the destination was rolled back and
+  the rolled-back snapshots were expired skipped the checkpointed
+  batches and marked the job completed, with their rows missing. The
+  resume is now refused, as it already was before the expiry.
+- Compaction rewrote a large partition again on every run: its own
+  output files, smaller than `target_size_mb` once compressed, counted
+  as small files. Delete files were also counted as small data files.
+- `verify(method="partition_hash")` raised `ArrowTypeError` for tables
+  with list or map columns, and did not compare the rows of a `NaN`
+  partition value at all.
+- Polaris client: the token request no longer follows redirects (a
+  307 or 308 would re-send the client secret to the redirect target);
+  catalog, namespace, table and policy names are percent-encoded into
+  the request path; a `~/.netrc` entry for the host no longer replaces
+  the bearer token; error bodies are scrubbed of the credential and
+  cut to a bounded length; a policy with a non-integer `version` raises
+  `PolarisError` instead of `TypeError`.
+
 ## [0.2.0] - 2026-12-19
 
 A correctness release for the migration workflow. It fixes several ways

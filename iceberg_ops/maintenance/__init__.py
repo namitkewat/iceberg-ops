@@ -19,15 +19,16 @@ Public API
 :func:`compact_small_files_streaming(table, *, target_size_mb=512, ...)`
     Partition-aware compaction for Identity-partitioned (or
     unpartitioned) tables. Rewrites qualifying partitions into
-    Parquet files of roughly ``target_size_mb`` and swaps them in via
-    one PyIceberg transaction. Peak memory grows with the files per
-    partition; it is not bounded by ``target_size_mb``.
+    Parquet files (one per ``target_size_mb`` of in-memory data) and
+    swaps them in via one PyIceberg transaction. Refuses tables with
+    delete files. Peak memory grows with the files per partition; it
+    is not bounded by ``target_size_mb``.
 
 :func:`expire_snapshots(table, *, max_age_hours=None, min_snapshots=None, dry_run=False)`
-    Expire snapshots older than *max_age_hours* while keeping at
-    least *min_snapshots* and every branch / tag head. Unset
-    arguments fall back to the table's ``history.expire.*``
-    properties. Metadata-only.
+    Expire snapshots older than *max_age_hours* while keeping the
+    newest *min_snapshots* of every branch and every branch / tag
+    head. Unset arguments fall back to the table's
+    ``history.expire.*`` properties. Metadata-only.
 
 :func:`remove_orphan_files(table, *, older_than_hours=72, sweep=("data", "metadata"), dry_run=True)`
     Recursively walk the table location and report (or, with
@@ -38,7 +39,7 @@ Public API
 :func:`table_health_report(table, small_file_threshold_mb=100)`
     Read-only diagnostic of file layout, snapshot count, and
     partition surface, with actionable recommendations. Reads
-    ``inspect.files()``, which builds one Python dict per file, so
+    ``inspect.data_files()``, which builds one Python dict per file, so
     cost grows with the file count.
 
 Local filesystem only

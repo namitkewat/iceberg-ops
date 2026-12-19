@@ -7,10 +7,10 @@ Public API
 ----------
 ``expire_snapshots(table, *, max_age_hours=None, min_snapshots=None, dry_run=False)``
     Identify and expire snapshots older than *max_age_hours*, while
-    always keeping at least *min_snapshots* and never expiring a branch
-    or tag head. Unset arguments fall back to the table's
-    ``history.expire.*`` properties, then to the Iceberg defaults
-    (5 days, 1 snapshot).
+    always keeping the newest *min_snapshots* of every branch and never
+    expiring a branch or tag head. Unset arguments fall back to the
+    table's ``history.expire.*`` properties, then to the Iceberg
+    defaults (5 days, 1 snapshot).
 
 Expiry is metadata-only: the snapshots are removed from table metadata
 but their data files stay on storage until an orphan cleanup (see
@@ -36,13 +36,21 @@ _MIN_SNAPSHOTS_PROPERTY = "history.expire.min-snapshots-to-keep"
 _DEFAULT_MAX_AGE_MS = 432_000_000  # 5 days
 _DEFAULT_MIN_SNAPSHOTS = 1
 _MS_PER_HOUR = 3_600_000
+# Attempts at the expiry commit when the table changes underneath it.
+_COMMIT_ATTEMPTS = 3
 
 
 def _expire_snapshot_ids(table: Table, snapshot_ids: list[int]) -> None:
-    """Expire the given *snapshot_ids* via ``Table.maintenance``.
+    """Remove the given *snapshot_ids* from the table metadata.
 
-    The caller must have filtered out branch and tag heads already;
-    PyIceberg refuses to expire them.
+    The caller must have filtered out branch and tag heads already.
+
+    The commit asserts that every branch and tag still points at the
+    snapshot it pointed at when the table was last refreshed.
+    ``Table.maintenance.expire_snapshots()`` sends no such requirement,
+    and removing a snapshot also removes any ref that points at it, so
+    a concurrent rollback onto an expiring snapshot could otherwise
+    drop the branch.
 
     Parameters
     ----------
@@ -50,9 +58,102 @@ def _expire_snapshot_ids(table: Table, snapshot_ids: list[int]) -> None:
         The Iceberg table whose snapshots should be expired.
     snapshot_ids : list of int
         Snapshot IDs to expire. An empty list is a no-op.
+
+    Raises
+    ------
+    CommitFailedException
+        If a branch or tag moved since the table was refreshed.
     """
-    if snapshot_ids:
-        table.maintenance.expire_snapshots().by_ids(snapshot_ids).commit()
+    if not snapshot_ids:
+        return
+    from pyiceberg.table.update import AssertRefSnapshotId, RemoveSnapshotsUpdate
+
+    # The models accept their Python field names at runtime; mypy only
+    # sees the dashed aliases of the pydantic-synthesised signatures.
+    requirements = tuple(
+        AssertRefSnapshotId(ref=name, snapshot_id=ref.snapshot_id)  # type: ignore[call-arg]
+        for name, ref in table.metadata.refs.items()
+    )
+    update = RemoveSnapshotsUpdate(snapshot_ids=snapshot_ids)  # type: ignore[call-arg]
+    table.catalog.commit_table(table, requirements, (update,))
+
+
+def _plan_expiry(
+    table: Table,
+    *,
+    min_snapshots: int,
+    cutoff_ms: int | None,
+    now_ms: int,
+) -> tuple[list[int], list[int]]:
+    """
+    Choose the snapshots to expire from the table's current metadata.
+
+    Retention follows the Iceberg rules, per branch: walking back from
+    a branch head, a snapshot is kept while it is among the first
+    ``min-snapshots-to-keep`` or younger than ``max-snapshot-age``. A
+    branch's own ``min-snapshots-to-keep`` / ``max-snapshot-age-ms``
+    settings take precedence over the table-level values passed in.
+    Branch and tag heads are always kept. A snapshot no branch reaches
+    (left behind by a rollback, for example) is kept only while it is
+    younger than the table-level age.
+
+    Parameters
+    ----------
+    table : Table
+        The refreshed table.
+    min_snapshots : int
+        Table-level minimum number of snapshots to keep per branch.
+    cutoff_ms : int or None
+        Table-level age cutoff as epoch milliseconds; ``None`` expires
+        nothing by age.
+    now_ms : int
+        Current time as epoch milliseconds, for per-branch ages.
+
+    Returns
+    -------
+    tuple of (list of int, list of int)
+        The snapshot IDs to expire, and the IDs old enough to expire
+        that are kept only because a branch or tag points at them. Both
+        are newest first.
+    """
+    from pyiceberg.table.refs import SnapshotRefType
+    from pyiceberg.table.snapshots import ancestors_of
+
+    metadata = table.metadata
+    snapshots = sorted(metadata.snapshots, key=lambda s: s.timestamp_ms, reverse=True)
+    if cutoff_ms is None:
+        return [], []
+
+    heads = {ref.snapshot_id for ref in metadata.refs.values()}
+    kept_by_rule: set[int] = set()
+    branches = [
+        ref for ref in metadata.refs.values() if ref.snapshot_ref_type == SnapshotRefType.BRANCH
+    ]
+    for ref in branches:
+        head = metadata.snapshot_by_id(ref.snapshot_id)
+        min_keep = ref.min_snapshots_to_keep or min_snapshots
+        branch_cutoff = (
+            cutoff_ms if ref.max_snapshot_age_ms is None else now_ms - ref.max_snapshot_age_ms
+        )
+        for index, snap in enumerate(ancestors_of(head, metadata)):
+            if index >= min_keep and snap.timestamp_ms < branch_cutoff:
+                # Older ancestors are further back and older still.
+                break
+            kept_by_rule.add(snap.snapshot_id)
+    if not branches:
+        # No branch to walk (a table whose main branch was removed):
+        # keep the newest snapshots by time instead.
+        kept_by_rule.update(s.snapshot_id for s in snapshots[:min_snapshots])
+
+    old_enough = [s for s in snapshots if s.timestamp_ms < cutoff_ms]
+    keep = kept_by_rule | heads
+    expire_ids = [s.snapshot_id for s in old_enough if s.snapshot_id not in keep]
+    protected_ids = [
+        s.snapshot_id
+        for s in old_enough
+        if s.snapshot_id in heads and s.snapshot_id not in kept_by_rule
+    ]
+    return expire_ids, protected_ids
 
 
 @dataclass
@@ -92,11 +193,15 @@ def expire_snapshots(
     """
     Expire old snapshots based on age and minimum count policy.
 
-    Snapshots are sorted newest-first. The function expires snapshots
-    older than *max_age_hours* but always retains the *min_snapshots*
-    most recent ones. Branch and tag heads (including the current
-    snapshot after a rollback) are never expired; they count towards
-    *min_snapshots*. Dry-run and real runs select the same snapshots.
+    Retention follows the Iceberg rules and is worked out per branch:
+    walking back from each branch head, a snapshot is kept while it is
+    among the newest *min_snapshots* of that branch or younger than
+    *max_age_hours*. A branch's own ``min-snapshots-to-keep`` /
+    ``max-snapshot-age-ms`` settings take precedence. Branch and tag
+    heads are never expired. A snapshot that no branch reaches any more
+    (left behind by a rollback, for example) does not count towards
+    *min_snapshots* and expires once it is older than *max_age_hours*.
+    Dry-run and real runs select the same snapshots.
 
     Expiry is metadata-only: data files of expired snapshots stay on
     storage until an orphan cleanup reclaims them.
@@ -114,7 +219,8 @@ def expire_snapshots(
         ``9223372036854775807``, Java's ``Long.MAX_VALUE``) expires
         nothing by age.
     min_snapshots : int, optional
-        Always keep at least this many snapshots. When ``None`` (the
+        Always keep at least this many snapshots of every branch,
+        counted back from its head. When ``None`` (the
         default), the table property
         ``history.expire.min-snapshots-to-keep`` is used, falling back
         to the Iceberg default of ``1``.
@@ -133,13 +239,18 @@ def expire_snapshots(
         If the resolved ``min_snapshots`` is below 1 or the resolved
         ``max_age_hours`` is negative, or if a ``history.expire.*``
         property is not an integer.
+    CommitFailedException
+        If branches or tags kept moving while the expiry was being
+        committed (three attempts). Nothing was expired.
 
     Notes
     -----
-    PyIceberg commits the expiry without asserting the table's refs,
-    so a tag created on an expiring snapshot between this function's
-    refresh and its commit is dropped with the snapshot. Avoid
-    creating tags while an expiry runs.
+    The commit asserts that every branch and tag still points where it
+    did when the snapshots were chosen; if one moved, the choice is
+    made again from the new state. A tag or branch *created* on an
+    expiring snapshot between the refresh and the commit cannot be
+    asserted and is dropped with the snapshot. Avoid creating refs on
+    old snapshots while an expiry runs.
     """
     table.refresh()
 
@@ -170,57 +281,59 @@ def expire_snapshots(
         else datetime.datetime.fromtimestamp(cutoff_ms / 1000, tz=datetime.UTC).isoformat()
     )
 
-    snapshots = sorted(
-        table.metadata.snapshots,
-        key=lambda s: s.timestamp_ms,
-        reverse=True,
-    )
-    total = len(snapshots)
+    from pyiceberg.exceptions import CommitFailedException
 
-    # Branch and tag heads can never be expired.
-    protected = {ref.snapshot_id for ref in table.metadata.refs.values()}
-
-    # Always keep the newest min_snapshots; of the rest, expire the old
-    # ones that no ref points at.
-    old_enough = (
-        []
-        if cutoff_ms is None
-        else [s for s in snapshots[min_snapshots:] if s.timestamp_ms < cutoff_ms]
-    )
-    expire_ids = [s.snapshot_id for s in old_enough if s.snapshot_id not in protected]
-    protected_ids = [s.snapshot_id for s in old_enough if s.snapshot_id in protected]
-
-    if not expire_ids:
-        logger.info(
-            "No snapshots to expire for '%s' (%d total, cutoff=%s).",
-            table.name(),
-            total,
-            cutoff_label,
-        )
-        return SnapshotExpiryResult(
-            total_snapshots=total,
-            expired_count=0,
-            retained_count=total,
-            expired_ids=[],
-            protected_ids=protected_ids,
+    for attempt in range(1, _COMMIT_ATTEMPTS + 1):
+        total = len(table.metadata.snapshots)
+        expire_ids, protected_ids = _plan_expiry(
+            table, min_snapshots=min_snapshots, cutoff_ms=cutoff_ms, now_ms=now_ms
         )
 
-    if dry_run:
-        logger.info(
-            "Expire dry-run for '%s': would expire %d of %d snapshots.",
-            table.name(),
-            len(expire_ids),
-            total,
-        )
-        return SnapshotExpiryResult(
-            total_snapshots=total,
-            expired_count=len(expire_ids),
-            retained_count=total - len(expire_ids),
-            expired_ids=expire_ids,
-            protected_ids=protected_ids,
-        )
+        if not expire_ids:
+            logger.info(
+                "No snapshots to expire for '%s' (%d total, cutoff=%s).",
+                table.name(),
+                total,
+                cutoff_label,
+            )
+            return SnapshotExpiryResult(
+                total_snapshots=total,
+                expired_count=0,
+                retained_count=total,
+                expired_ids=[],
+                protected_ids=protected_ids,
+            )
 
-    _expire_snapshot_ids(table, expire_ids)
+        if dry_run:
+            logger.info(
+                "Expire dry-run for '%s': would expire %d of %d snapshots.",
+                table.name(),
+                len(expire_ids),
+                total,
+            )
+            return SnapshotExpiryResult(
+                total_snapshots=total,
+                expired_count=len(expire_ids),
+                retained_count=total - len(expire_ids),
+                expired_ids=expire_ids,
+                protected_ids=protected_ids,
+            )
+
+        try:
+            _expire_snapshot_ids(table, expire_ids)
+            break
+        except CommitFailedException:
+            # A branch or tag moved (another commit landed) since the
+            # refresh. Choose again from the new state.
+            if attempt == _COMMIT_ATTEMPTS:
+                raise
+            logger.info(
+                "'%s' changed while expiring snapshots; retrying (%d of %d).",
+                ".".join(table.name()),
+                attempt,
+                _COMMIT_ATTEMPTS - 1,
+            )
+            table.refresh()
 
     table.refresh()
     retained = len(table.metadata.snapshots)

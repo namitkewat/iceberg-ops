@@ -187,12 +187,13 @@ Format versions, delete files and deletion vectors
   iceberg-ops never writes position-delete files, equality-delete files
   or deletion vectors.
 * ``compact_small_files_streaming`` does not support tables that already
-  contain delete files or deletion vectors, and it does not check for
-  them. Do not run it on such tables.
+  contain delete files or deletion vectors and refuses them with
+  ``NotImplementedError``.
 * ``remove_orphan_files`` keeps every file the table metadata
   references, including delete files, deletion-vector Puffin files and
   statistics files.
-* ``table_health_report`` does not account for delete files.
+* ``table_health_report`` counts data files only; delete files are not
+  reported.
 * Format version 3 features are handled only as far as PyIceberg 0.12
   supports them, and PyIceberg 0.12 cannot create or write version 3
   tables. iceberg-ops has no tests against a version 3 table. It does
@@ -213,8 +214,10 @@ and namespace. Because that run's ``upgrade()`` may already have run,
 keep ``upgrade()`` idempotent. Runners for different namespaces can
 share the history table. See :doc:`schema_migrations` for the details.
 
-A data-migration checkpoint file belongs to one job; do not share it
-between concurrent runs. A concurrent append to a partition being
+A data-migration checkpoint file belongs to one job. A run holds a lock
+file next to it (``<checkpoint>.lock``), so a second run on the same
+checkpoint is refused instead of writing every remaining batch twice.
+A concurrent append to a partition being
 compacted fails the run with ``ValidationException`` and the staged
 files are removed. PyIceberg retries the commit after appends to other
 partitions; those appends are preserved and counted in

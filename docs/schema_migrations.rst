@@ -432,6 +432,11 @@ to adopt iceberg-ops on tables that already exist. It does not check
 that the live schema matches what the stamped migrations would have
 produced.
 
+``rollback`` and ``stamp`` change the history (and ``rollback`` the
+tables). Both take ``--dry-run`` (``dry_run=True`` from Python), which
+lists the versions they would act on and changes nothing; ``plan`` does
+the same for ``migrate``.
+
 Concurrent runs
 ---------------
 

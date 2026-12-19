@@ -173,3 +173,37 @@ class TestFetchTablePolicies:
         )
         client = PolarisClient("https://x", "cat", token="t", session=sess)
         assert fetch_table_policies(client, "ns", "tbl") == []
+
+
+class TestUnreadablePolicies:
+    @pytest.mark.parametrize("version", ["one", None, [1], {"v": 1}])
+    def test_non_integer_version_is_a_polaris_error(self, version) -> None:
+        raw = {"name": "p", "type": "system.snapshot-expiry", "version": version}
+        with pytest.raises(PolarisError, match="non-integer version"):
+            parse_policy(raw)
+
+    def test_numeric_string_version_is_accepted(self) -> None:
+        raw = {"name": "p", "type": "system.snapshot-expiry", "version": "3"}
+        assert parse_policy(raw).version == 3
+
+    def test_fetch_reports_the_entries_it_dropped(self) -> None:
+        sess = FakeSession()
+        sess.register(
+            "GET",
+            "/applicable-policies",
+            FakeResponse(
+                json_body={
+                    "applicable-policies": [
+                        {"name": "good", "type": "system.snapshot-expiry"},
+                        {"name": "no-type"},
+                        {"name": "bad", "type": "system.snapshot-expiry", "version": "x"},
+                    ]
+                }
+            ),
+        )
+        client = PolarisClient("https://x", "cat", token="t", session=sess)
+        dropped: list[str] = []
+        policies = fetch_table_policies(client, "ns", "t", unparseable=dropped)
+        assert [p.name for p in policies] == ["good"]
+        assert len(dropped) == 2
+        assert any("non-integer version" in reason for reason in dropped)

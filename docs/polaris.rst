@@ -206,18 +206,23 @@ saying so on every run.
   command-line arguments are visible in process listings and CI logs.
   Auth validation runs before any HTTP or catalog work; a missing or
   doubled credential is a usage error (exit 2).
-* A ``--polaris-url`` that uses plain ``http`` to a host other than
-  ``localhost`` / ``127.0.0.1`` / ``::1`` prints a warning, because
-  credentials are then sent unencrypted.
+* A ``--polaris-url`` that is not ``https`` is refused for a host
+  other than ``localhost`` / ``127.0.0.1`` / ``::1``, because
+  credentials would be sent unencrypted. ``--allow-insecure-http``
+  (``PolarisClient(allow_insecure_http=True)``) accepts it and prints
+  a warning. The token request does not follow redirects, and names
+  are percent-encoded into the request path.
 * The table the policies act on is loaded with ``--catalog`` (plus
   ``--db-path`` / ``--warehouse`` for sqlite) or with
   ``--catalog-name NAME`` for a catalog defined in ``.pyiceberg.yaml``
   or ``PYICEBERG_CATALOG__<NAME>__*`` environment variables. One of
   the two is required.
 * ``--dry-run`` forwards ``dry_run=True`` to every maintenance op so
-  the table isn't mutated.
+  the table isn't mutated. A real run expires snapshots and needs
+  ``--yes``; without either flag the command is a usage error.
 * Exit codes: 1 when the Polaris request fails, 2 when any policy
-  dispatch fails (skipped policies do not count), 0 otherwise.
+  dispatch fails or a policy could not be read (skipped policies do
+  not count), 0 otherwise.
 
 Python API
 ----------

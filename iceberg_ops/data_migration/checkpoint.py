@@ -92,9 +92,17 @@ the rename itself survives a power loss.
 
 Concurrency
 -----------
-Single-writer only. Two ``DataMigrator`` runs pointed at the same
-checkpoint will overwrite each other's progress with no
-interlocking. Use one checkpoint file per migration job.
+Single-writer only: use one checkpoint file per migration job.
+:class:`~iceberg_ops.data_migration.DataMigrator` holds a lock file,
+``<path>.lock``, for the length of a run, so a second run pointed at
+the same checkpoint (an overlapping schedule, an orchestrator retry)
+raises :class:`CheckpointError` instead of writing every remaining
+batch a second time. The lock is created with ``O_EXCL`` and removed
+when the run ends, also when it ends with an exception. A process that
+is killed leaves the lock behind; once you are sure that run is gone,
+remove it with :meth:`CheckpointStore.break_lock` (CLI:
+``migrate-data --force-unlock``). The lock works between processes
+that see the same filesystem; it is advisory and guards nothing else.
 """
 
 from __future__ import annotations
@@ -104,6 +112,8 @@ import datetime
 import json
 import logging
 import os
+import socket
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -180,8 +190,111 @@ class CheckpointStore:
         # it next to the live file keeps both on the same filesystem
         # so os.replace stays atomic.
         self._tmp_path: Path = self._path.with_suffix(self._path.suffix + ".tmp")
+        self._lock_path: Path = self._path.with_suffix(self._path.suffix + ".lock")
+        self._lock_held = False
         # Lazy: don't touch disk until any method is called.
         self._state: dict[str, Any] | None = None
+
+    # ------------------------------------------------------------------
+    # Run lock
+    # ------------------------------------------------------------------
+
+    @property
+    def lock_path(self) -> Path:
+        """Path of the lock file a run holds (``<path>.lock``)."""
+        return self._lock_path
+
+    def acquire_lock(self) -> None:
+        """
+        Take the run lock, or raise if another run holds it.
+
+        Creates ``<path>.lock`` exclusively and records the process ID,
+        host name and time in it. Calling it again on a store that
+        already holds the lock is a no-op.
+
+        Raises
+        ------
+        CheckpointError
+            If the lock file already exists. The message names the
+            holder and how to remove a lock left by a killed process.
+        """
+        if self._lock_held:
+            return
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        holder = {
+            "pid": os.getpid(),
+            "host": socket.gethostname(),
+            "locked_at": _now_utc_iso(),
+        }
+        try:
+            fd = os.open(self._lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            raise CheckpointError(
+                f"Checkpoint {self._path} is in use by another run "
+                f"({self._describe_lock()}). Two runs on one checkpoint write every "
+                "remaining batch twice. If that run is no longer alive, remove the "
+                f"lock with CheckpointStore.break_lock() (CLI: --force-unlock) or "
+                f"delete {self._lock_path}."
+            ) from None
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(holder, fh)
+        self._lock_held = True
+
+    def release_lock(self) -> None:
+        """Remove the run lock if this store holds it; otherwise do nothing."""
+        if not self._lock_held:
+            return
+        with contextlib.suppress(FileNotFoundError):
+            self._lock_path.unlink()
+        self._lock_held = False
+
+    def break_lock(self) -> bool:
+        """
+        Remove a lock file left behind by a run that was killed.
+
+        Only call this when no other run is using the checkpoint: it
+        removes the lock whoever holds it.
+
+        Returns
+        -------
+        bool
+            ``True`` if a lock file was removed.
+        """
+        try:
+            self._lock_path.unlink()
+        except FileNotFoundError:
+            return False
+        self._lock_held = False
+        logger.warning("CheckpointStore: removed lock %s.", self._lock_path)
+        return True
+
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[None]:
+        """
+        Hold the run lock for the length of a ``with`` block.
+
+        Raises
+        ------
+        CheckpointError
+            If another run holds the lock.
+        """
+        already_held = self._lock_held
+        self.acquire_lock()
+        try:
+            yield
+        finally:
+            if not already_held:
+                self.release_lock()
+
+    def _describe_lock(self) -> str:
+        """Return who holds the lock, as far as the lock file says."""
+        try:
+            holder = json.loads(self._lock_path.read_text(encoding="utf-8"))
+            return (
+                f"process {holder['pid']} on host {holder['host']!r}, since {holder['locked_at']}"
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            return f"lock file {self._lock_path}"
 
     # ------------------------------------------------------------------
     # Disk I/O (private)

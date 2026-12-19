@@ -681,6 +681,8 @@ class MigrationRunner:
         self,
         steps: int = 1,
         target: str | int | None = None,
+        *,
+        dry_run: bool = False,
     ) -> None:
         """
         Roll back applied migrations (highest version first).
@@ -698,6 +700,11 @@ class MigrationRunner:
             undo all versions strictly greater than *target*). Accepts
             1-4 digits or an ``int``; ``"0000"`` undoes every applied
             migration. Must name a discovered or applied version.
+        dry_run : bool, optional
+            Print the migrations that would be rolled back, newest
+            first, and return. No ``downgrade()`` runs and nothing is
+            written; the same checks run, so a missing migration file
+            is still reported.
 
         Returns
         -------
@@ -756,6 +763,15 @@ class MigrationRunner:
                 "nothing rolled back"
             )
 
+        if dry_run:
+            for version in to_undo:
+                print(f"  [would roll back] {version} - {all_migs[version].description}")
+            print(
+                f"\n  {len(to_undo)} migration(s) would be rolled back from "
+                f"[{self._namespace}]. Nothing was changed."
+            )
+            return
+
         rolled_back_by_us: set[str] = set()
         for version in to_undo:
             mig = all_migs[version]
@@ -804,7 +820,7 @@ class MigrationRunner:
 
         print(f"\n  Done. Rolled back {len(to_undo)} migration(s) from [{self._namespace}].")
 
-    def stamp(self, target: str | int | None = None) -> None:
+    def stamp(self, target: str | int | None = None, *, dry_run: bool = False) -> None:
         """
         Mark migrations up to *target* as applied without running
         ``upgrade()``.
@@ -827,6 +843,9 @@ class MigrationRunner:
             stamps every discovered migration. Accepts 1-4 digits
             (``"2"``, ``"0002"``) or an ``int``; it must name a
             discovered migration.
+        dry_run : bool, optional
+            Print the migrations that would be stamped and return.
+            Nothing is written (the history table is not created).
 
         Raises
         ------
@@ -860,6 +879,15 @@ class MigrationRunner:
 
         if not to_stamp:
             print(f"  [{self._namespace}] Nothing to stamp.")
+            return
+
+        if dry_run:
+            for mig in to_stamp:
+                print(f"  [would stamp] {mig.version} - {mig.description}")
+            print(
+                f"\n  {len(to_stamp)} migration(s) would be stamped for "
+                f"[{self._namespace}]. Nothing was changed."
+            )
             return
 
         for mig in to_stamp:

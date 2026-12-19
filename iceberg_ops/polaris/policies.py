@@ -117,8 +117,8 @@ def parse_policy(raw: dict[str, Any]) -> Policy:
     Raises
     ------
     PolarisError
-        On missing required fields (``name``, ``type``) or
-        unparseable ``content``.
+        On missing required fields (``name``, ``type``), unparseable
+        ``content`` or a ``version`` that is not an integer.
     """
     if not isinstance(raw, dict):
         raise PolarisError(f"parse_policy expected a dict, got {type(raw).__name__}")
@@ -153,13 +153,21 @@ def parse_policy(raw: dict[str, Any]) -> Policy:
             f"{type(content_raw).__name__}; expected dict or JSON string."
         )
 
+    raw_version = raw.get("version", 0)
+    try:
+        version = int(raw_version)
+    except (TypeError, ValueError):
+        raise PolarisError(
+            f"Polaris policy {name!r} has a non-integer version: {raw_version!r}"
+        ) from None
+
     return Policy(
         name=str(name),
         policy_type=str(policy_type),
         content=content,
         description=raw.get("description"),
         inheritable=bool(raw.get("inheritable", False)),
-        version=int(raw.get("version", 0)),
+        version=version,
     )
 
 
@@ -167,6 +175,8 @@ def fetch_table_policies(
     client: PolarisClient,
     namespace: str,
     table: str,
+    *,
+    unparseable: list[str] | None = None,
 ) -> list[Policy]:
     """Fetch and parse all policies applicable to ``namespace.table``.
 
@@ -185,12 +195,16 @@ def fetch_table_policies(
         Namespace name (dot-separated for multi-level).
     table : str
         Table name within the namespace.
+    unparseable : list of str, optional
+        If given, the reason for each dropped entry is appended to it,
+        so a caller can tell "no policies apply" from "policies apply
+        but none could be read".
 
     Returns
     -------
     list of Policy
-        Parsed policies, with any unparseable entries silently
-        dropped (with a logged warning).
+        Parsed policies. Unparseable entries are dropped, with a
+        logged warning each and a line in *unparseable* when given.
     """
     raw = client.list_applicable_policies_for_table(namespace, table)
     policies: list[Policy] = []
@@ -204,6 +218,8 @@ def fetch_table_policies(
                 table,
                 exc,
             )
+            if unparseable is not None:
+                unparseable.append(str(exc))
     return policies
 
 

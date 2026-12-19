@@ -74,8 +74,9 @@ def table_health_report(
     """
     Generate a read-only health report for an Iceberg table.
 
-    Aggregates file sizes with :mod:`pyarrow.compute`. The input comes
-    from ``table.inspect.files()``, which builds one Python dict per
+    Aggregates data-file sizes with :mod:`pyarrow.compute` (delete
+    files are not counted). The input comes from
+    ``table.inspect.data_files()``, which builds one Python dict per
     file, so time and memory grow with the number of files. Also
     computes snapshot count and oldest-snapshot age for retention
     recommendations.
@@ -106,14 +107,13 @@ def table_health_report(
     # --- File statistics --------------------------------------------------
     sizes = None
     total_files = 0
-    try:
-        files_arrow = table.inspect.files()
+    if table.current_snapshot() is not None:
+        # Data files only: a delete file is not a small data file. An
+        # I/O error or an unreadable manifest propagates; reporting "no
+        # data files" for a table that cannot be read would be wrong.
+        files_arrow = table.inspect.data_files()
         sizes = files_arrow.column("file_size_in_bytes")  # ChunkedArray
         total_files = sizes.length()
-    except Exception:
-        # Some catalog backends raise on inspect.files() for empty
-        # tables; we recover with zero stats below.
-        pass
 
     if sizes is not None and total_files:
         total_size_bytes = cast(int, pc.sum(sizes).as_py())

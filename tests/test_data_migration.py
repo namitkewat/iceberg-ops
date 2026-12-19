@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import re
 from pathlib import Path
 
@@ -2559,6 +2560,36 @@ class TestDataMigratorRolledBackDestination:
             DataMigrator(src, dst, batch_rows=2, checkpoint=cp).run()
         assert _ids(dst) == [1000]
 
+    def test_rollback_then_expiry_of_the_batches_then_resume_refused(
+        self, memory_catalog, tmp_path: Path
+    ) -> None:
+        """Expiring the rolled-back batch snapshots must not hide the rollback.
+
+        Without the refusal the resume skipped batches 0 and 1, wrote
+        only the rest and marked the checkpoint completed: rows lost.
+        """
+        src, dst, cp = self._crash_after_two_batches(memory_catalog, tmp_path, "e")
+        before = cp.job["dest_snapshot_before"]  # type: ignore[index]
+        rollback_to_snapshot(dst, before)
+        dst.maintenance.expire_snapshots().by_ids(list(cp.dest_snapshot_ids)).commit()
+        dst.refresh()
+        assert all(dst.metadata.snapshot_by_id(s) is None for s in cp.dest_snapshot_ids)
+        assert _ids(dst) == [1000, 1001]
+        snapshots = _snapshot_count(dst)
+
+        with pytest.raises(CheckpointError, match="no longer contains") as exc_info:
+            DataMigrator(src, dst, batch_rows=2, checkpoint=cp).run()
+
+        assert f"rollback_to_snapshot(dest, {before})" in str(exc_info.value)
+        assert _ids(dst) == [1000, 1001]
+        assert _snapshot_count(dst) == snapshots
+        assert CheckpointStore(cp.path).completed is False
+
+        # The remedy the error gives still works.
+        cp.reset()
+        DataMigrator(src, dst, batch_rows=2, checkpoint=cp).run()
+        assert _ids(dst) == [*range(6), 1000, 1001]
+
     def test_expiry_gap_in_history_does_not_block_resume(
         self, memory_catalog, tmp_path: Path
     ) -> None:
@@ -3112,3 +3143,240 @@ class TestVerifyUnsupportedAndCounts:
 
         assert result.matches is True
         assert (result.source_count, result.dest_count) == (2, 2)
+
+
+class TestCheckpointRunLock:
+    """One run per checkpoint: ``<path>.lock`` is held for the length of a run."""
+
+    def test_second_store_cannot_take_a_held_lock(self, tmp_path: Path) -> None:
+        first = CheckpointStore(tmp_path / "cp.json")
+        second = CheckpointStore(tmp_path / "cp.json")
+        first.acquire_lock()
+        assert first.lock_path == tmp_path / "cp.json.lock"
+        assert first.lock_path.exists()
+        with pytest.raises(CheckpointError, match="in use by another run") as exc_info:
+            second.acquire_lock()
+        message = str(exc_info.value)
+        assert f"process {os.getpid()} on host" in message
+        assert "break_lock()" in message and "--force-unlock" in message
+        first.release_lock()
+        assert not first.lock_path.exists()
+        second.acquire_lock()
+        second.release_lock()
+
+    def test_acquire_is_reentrant_and_release_is_idempotent(self, tmp_path: Path) -> None:
+        store = CheckpointStore(tmp_path / "cp.json")
+        store.acquire_lock()
+        store.acquire_lock()
+        store.release_lock()
+        store.release_lock()
+        assert not store.lock_path.exists()
+
+    def test_release_never_removes_another_stores_lock(self, tmp_path: Path) -> None:
+        holder = CheckpointStore(tmp_path / "cp.json")
+        other = CheckpointStore(tmp_path / "cp.json")
+        holder.acquire_lock()
+        other.release_lock()
+        assert holder.lock_path.exists()
+
+    def test_break_lock_removes_a_stale_lock(self, tmp_path: Path) -> None:
+        killed = CheckpointStore(tmp_path / "cp.json")
+        killed.acquire_lock()  # stands in for a run that was killed
+        fresh = CheckpointStore(tmp_path / "cp.json")
+        assert fresh.break_lock() is True
+        assert fresh.break_lock() is False
+        fresh.acquire_lock()
+        fresh.release_lock()
+
+    def test_unreadable_lock_file_still_refuses(self, tmp_path: Path) -> None:
+        store = CheckpointStore(tmp_path / "cp.json")
+        store.lock_path.write_text("not json", encoding="utf-8")
+        with pytest.raises(CheckpointError, match="in use by another run"):
+            store.acquire_lock()
+
+    def test_run_is_refused_while_another_run_holds_the_checkpoint(
+        self, memory_catalog, tmp_path: Path
+    ) -> None:
+        """Without the lock, the two runs would each append every batch."""
+        src = _make_table(memory_catalog, "dm", "src_lock", _BASIC_SCHEMA)
+        dst = _make_table(memory_catalog, "dm", "dst_lock", _BASIC_SCHEMA)
+        _seed(src, 6)
+        running = CheckpointStore(tmp_path / "cp.json")
+        running.acquire_lock()  # the first run is still going
+        snapshots = _snapshot_count(dst)
+
+        late = CheckpointStore(tmp_path / "cp.json")
+        with pytest.raises(CheckpointError, match="in use by another run"):
+            DataMigrator(src, dst, batch_rows=2, checkpoint=late).run()
+
+        assert _snapshot_count(dst) == snapshots
+        assert not (tmp_path / "cp.json").exists()
+        assert running.lock_path.exists()  # the refused run left the lock alone
+
+        running.release_lock()
+        result = DataMigrator(src, dst, batch_rows=2, checkpoint=late).run()
+        assert result.rows_moved == 6
+
+    def test_lock_is_released_after_success_and_after_a_failed_run(
+        self, memory_catalog, tmp_path: Path
+    ) -> None:
+        src = _make_table(memory_catalog, "dm", "src_lock2", _BASIC_SCHEMA)
+        dst = _make_table(memory_catalog, "dm", "dst_lock2", _BASIC_SCHEMA)
+        _seed(src, 6)
+        cp = CheckpointStore(tmp_path / "cp.json")
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            DataMigrator(
+                src, _AppendErrorAfterN(dst, error_after=2), batch_rows=2, checkpoint=cp
+            ).run()
+        assert not cp.lock_path.exists()
+        # So the resume needs no unlocking.
+        DataMigrator(src, dst, batch_rows=2, checkpoint=cp).run()
+        assert not cp.lock_path.exists()
+        assert _ids(dst) == list(range(6))
+
+    def test_dry_run_ignores_the_lock(self, memory_catalog, tmp_path: Path) -> None:
+        src = _make_table(memory_catalog, "dm", "src_lock3", _BASIC_SCHEMA)
+        dst = _make_table(memory_catalog, "dm", "dst_lock3", _BASIC_SCHEMA)
+        _seed(src, 4)
+        running = CheckpointStore(tmp_path / "cp.json")
+        running.acquire_lock()
+        result = DataMigrator(
+            src, dst, checkpoint=CheckpointStore(tmp_path / "cp.json"), dry_run=True
+        ).run()
+        assert result.dry_run is True
+        assert running.lock_path.exists()
+
+
+class TestVerifyHardening:
+    """Verification must not pass when rows are missing or columns are nested."""
+
+    def test_sample_reports_a_destination_that_is_missing_its_tail(self, memory_catalog) -> None:
+        """Both sides hold the sampled rows; only the totals show the loss."""
+        src = _make_table(memory_catalog, "dm", "src_vs", _BASIC_SCHEMA)
+        dst = _make_table(memory_catalog, "dm", "dst_vs", _BASIC_SCHEMA)
+        _seed(src, 6)
+        _seed(dst, 4)
+
+        result = DataMigrator(src, dst).verify(method="sample", sample_size=2)
+
+        assert result.matches is False
+        assert (result.source_count, result.dest_count) == (6, 4)
+        assert result.sample_size == 2
+        assert any("row count mismatch: source=6, dest=4" in d for d in result.details)
+
+    def test_sample_still_matches_equal_tables(self, memory_catalog) -> None:
+        src = _make_table(memory_catalog, "dm", "src_vs2", _BASIC_SCHEMA)
+        dst = _make_table(memory_catalog, "dm", "dst_vs2", _BASIC_SCHEMA)
+        _seed(src, 6)
+        DataMigrator(src, dst).run()
+
+        result = DataMigrator(src, dst).verify(method="sample", sample_size=3)
+
+        assert result.matches is True
+        assert result.details == []
+        assert (result.source_count, result.dest_count) == (6, 6)
+
+    def test_content_hash_handles_nested_columns_in_any_row_order(self) -> None:
+        from iceberg_ops.data_migration.migrator import _hash_table_content
+
+        rows = [
+            {"id": 1, "tags": ["a", "b"], "attrs": {"k": 1}},
+            {"id": 2, "tags": [], "attrs": {"k": 2}},
+            {"id": 3, "tags": None, "attrs": None},
+        ]
+        schema = pa.schema(
+            [
+                pa.field("id", pa.int64()),
+                pa.field("tags", pa.list_(pa.string())),
+                pa.field("attrs", pa.struct([pa.field("k", pa.int64())])),
+            ]
+        )
+        table = pa.Table.from_pylist(rows, schema=schema)
+        shuffled = pa.Table.from_pylist(list(reversed(rows)), schema=schema)
+        columns = ["id", "tags", "attrs"]
+        assert _hash_table_content(table, columns) == _hash_table_content(shuffled, columns)
+
+        changed = [dict(rows[0], tags=["a", "c"]), *rows[1:]]
+        other = pa.Table.from_pylist(changed, schema=schema)
+        assert _hash_table_content(table, columns) != _hash_table_content(other, columns)
+        # Only the named columns count.
+        assert _hash_table_content(table, ["id", "attrs"]) == _hash_table_content(
+            other, ["id", "attrs"]
+        )
+
+    def test_partition_hash_on_a_table_with_a_list_column(self, memory_catalog) -> None:
+        """Sorting by a list column used to raise ArrowTypeError."""
+        schema = IcebergSchema(
+            NestedField(1, "id", ice_types.LongType(), required=True),
+            NestedField(
+                2,
+                "tags",
+                ice_types.ListType(
+                    element_id=3, element_type=ice_types.StringType(), element_required=False
+                ),
+            ),
+        )
+        src = _make_table(memory_catalog, "dm", "src_vl", schema)
+        dst = _make_table(memory_catalog, "dm", "dst_vl", schema)
+        src.append(
+            pa.Table.from_pylist(
+                [{"id": 1, "tags": ["a"]}, {"id": 2, "tags": ["b", "c"]}],
+                schema=src.schema().as_arrow(),
+            )
+        )
+        DataMigrator(src, dst).run()
+
+        assert DataMigrator(src, dst).verify(method="partition_hash").matches is True
+
+    def test_nan_partition_groups_are_compared(self) -> None:
+        """A NaN partition value used to select no rows on either side."""
+        from iceberg_ops.data_migration.migrator import _group_hash_by_columns
+
+        nan = float("nan")
+        left = pa.table({"p": [nan, nan, 1.0], "v": [1, 2, 3]})
+        same = pa.table({"p": [1.0, nan, nan], "v": [3, 2, 1]})
+        different = pa.table({"p": [nan, nan, 1.0], "v": [9, 9, 3]})
+
+        hashes = _group_hash_by_columns(left, ["p"], ["p", "v"])
+        assert len(hashes) == 2  # one NaN group, one group for 1.0
+        assert hashes == _group_hash_by_columns(same, ["p"], ["p", "v"])
+        other = _group_hash_by_columns(different, ["p"], ["p", "v"])
+        assert hashes.keys() == other.keys()
+        assert hashes != other
+
+
+class TestRequiredColumnWithoutSource:
+    """A required destination column cannot be null-filled or skipped."""
+
+    _DEST = IcebergSchema(
+        NestedField(1, "id", ice_types.LongType(), required=True),
+        NestedField(2, "name", ice_types.StringType()),
+        NestedField(3, "amount", ice_types.DoubleType()),
+        NestedField(4, "must", ice_types.LongType(), required=True),
+    )
+
+    @pytest.mark.parametrize("policy", ["null", "skip"])
+    def test_plan_is_refused(self, policy: str) -> None:
+        reconciler = SchemaReconciler(on_missing_in_source=policy)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="'must' is required") as exc_info:
+            reconciler.compute_plan(_BASIC_SCHEMA, self._DEST)
+        assert f"on_missing_in_source={policy!r}" in str(exc_info.value)
+
+    def test_optional_column_is_still_null_filled(self) -> None:
+        dest = IcebergSchema(*_BASIC_SCHEMA.fields, NestedField(4, "extra", ice_types.LongType()))
+        plan = SchemaReconciler(on_missing_in_source="null").compute_plan(_BASIC_SCHEMA, dest)
+        assert [p.dest_name for p in plan.projections if p.fill_with_null] == ["extra"]
+
+    def test_run_fails_before_touching_the_destination(self, memory_catalog) -> None:
+        """It used to fail at the first write, after the pre-flight changes."""
+        src = _make_table(memory_catalog, "dm", "src_rq", _BASIC_SCHEMA)
+        dst = _make_table(memory_catalog, "dm", "dst_rq", self._DEST)
+        _seed(src, 3)
+        before = dst.metadata_location
+
+        with pytest.raises(ValueError, match="'must' is required"):
+            DataMigrator(
+                src, dst, schema_reconciler=SchemaReconciler(on_missing_in_source="null")
+            ).run()
+
+        assert memory_catalog.load_table("dm.dst_rq").metadata_location == before

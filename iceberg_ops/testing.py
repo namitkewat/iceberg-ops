@@ -166,11 +166,14 @@ class FakeSession:
         json: Any = None,
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
+        auth: Any = None,
+        allow_redirects: bool = True,
     ) -> FakeResponse:
         """Mock for :meth:`requests.Session.request`.
 
-        Records the call and returns the next registered response
-        whose ``(method, path_substring)`` matches.
+        Records the call (including ``auth`` and ``allow_redirects``)
+        and returns the next registered response whose
+        ``(method, path_substring)`` matches.
 
         Raises
         ------
@@ -185,6 +188,8 @@ class FakeSession:
                 "json": json,
                 "headers": headers or {},
                 "timeout": timeout,
+                "auth": auth,
+                "allow_redirects": allow_redirects,
             }
         )
         return self._consume(method.upper(), url)
@@ -195,6 +200,8 @@ class FakeSession:
         *,
         data: Any = None,
         timeout: float | None = None,
+        auth: Any = None,
+        allow_redirects: bool = True,
     ) -> FakeResponse:
         """Mock for :meth:`requests.Session.post`.
 
@@ -208,6 +215,8 @@ class FakeSession:
                 "url": url,
                 "data": data,
                 "timeout": timeout,
+                "auth": auth,
+                "allow_redirects": allow_redirects,
             }
         )
         return self._consume("POST", url)

@@ -137,6 +137,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import time
 import uuid
 from collections.abc import Callable
@@ -313,7 +314,8 @@ class VerificationResult:
         ``True`` when source and destination agreed under the chosen
         method. For ``row_count`` this means equal counts; for
         ``partition_hash`` it means every partition's content hash
-        matched; for ``sample`` it means the sampled rows matched.
+        matched; for ``sample`` it means the sampled rows matched and
+        the total row counts are equal.
     source_count : int or None
         Total source rows seen (after row filter + snapshot pin +
         reconciler projection). Populated for ``row_count`` and
@@ -520,7 +522,8 @@ class DataMigrator:
             fingerprint), reads a source snapshot that no longer
             exists or differs from ``source_snapshot``, or records
             batches whose snapshots are no longer in the destination's
-            current history (the destination was rolled back). Raised
+            current history (the destination was rolled back). Also if
+            another run holds the checkpoint's lock file. Raised
             before any destination write.
         ValueError
             If the reconciler cannot map the schemas, ``upsert_keys``
@@ -536,6 +539,15 @@ class DataMigrator:
             ``pyiceberg-core`` and it is not installed (real runs
             only; a dry run reports it in ``plan.warnings``).
         """
+        if self.checkpoint is not None and not self.dry_run:
+            # One run per checkpoint: a second one would write every
+            # remaining batch again.
+            with self.checkpoint.locked():
+                return self._run()
+        return self._run()
+
+    def _run(self) -> MigrationResult:
+        """Run the migration; :meth:`run` holds the checkpoint lock around it."""
         started = time.monotonic()
 
         result = MigrationResult(
@@ -809,8 +821,12 @@ class DataMigrator:
           (PyIceberg clears the parent of a snapshot whose parent it
           expires), so when the walk does not reach the job's starting
           snapshot, only checkpointed snapshots committed after the
-          oldest walked one count as rolled back. An expired
-          checkpointed snapshot is never reported.
+          oldest walked one count as rolled back, and an expired
+          checkpointed snapshot is not reported. When the walk does
+          reach the starting snapshot it has seen the whole history
+          since the job began, so a checkpointed snapshot that is not
+          in it was rolled back, whether or not it has been expired
+          since.
         - A crash between a destination commit and
           :meth:`CheckpointStore.mark_committed` leaves a batch
           written but not recorded; replaying it would duplicate an
@@ -843,8 +859,15 @@ class DataMigrator:
         in_lineage = {s.snapshot_id for s in lineage}
         gone: list[int] = []
         for sid in cp.dest_snapshot_ids:
+            if sid in in_lineage:
+                continue
             recorded = self.dest.metadata.snapshot_by_id(sid)
-            if sid in in_lineage or recorded is None:
+            if recorded is None:
+                # Expired. A complete walk proves it was rolled back
+                # first (a rollback followed by routine expiry); after a
+                # walk that expiry cut short, nothing can be said.
+                if reached_start:
+                    gone.append(sid)
                 continue
             if oldest is None or _commit_order(recorded) > oldest:
                 gone.append(sid)
@@ -1174,11 +1197,12 @@ class DataMigrator:
             materialises both sides in full.
 
         ``sample``
-            Take the first ``sample_size`` rows on each side, sort
-            within the sample by all columns, hash, compare. Fast
-            but only reliable when both tables fit within
-            ``sample_size`` (degenerates to a full check) or when
-            the read order is deterministic across both sides.
+            Take the first ``sample_size`` rows on each side, hash
+            them independently of row order, compare, and also compare
+            the total row counts. Fast, but the content check is only
+            reliable when both tables fit within ``sample_size``
+            (degenerates to a full check) or when the read order is
+            deterministic across both sides.
 
         Parameters
         ----------
@@ -1371,18 +1395,28 @@ class DataMigrator:
         dst_hash = _hash_table_content(dst_table, column_names)
 
         compared = min(src_table.num_rows, dst_table.num_rows)
-        matches = src_hash == dst_hash
         details: list[str] = []
-        if not matches:
+        if src_hash != dst_hash:
             details.append(
                 f"sample-of-{compared} hash mismatch "
                 f"(source={src_hash[:12]}..., dest={dst_hash[:12]}...)"
             )
+        # A matching sample says nothing about the rows past it, so the
+        # totals are compared too (cheap: per-file record counts).
+        src_count = self.source.scan(
+            row_filter=self.row_filter, snapshot_id=source_snapshot
+        ).count()
+        dst_count = self.dest.scan().count()
+        if src_count != dst_count:
+            details.append(
+                f"row count mismatch: source={src_count}, "
+                f"dest={dst_count}, delta={dst_count - src_count}"
+            )
         return VerificationResult(
             method="sample",
-            matches=matches,
-            source_count=src_table.num_rows,
-            dest_count=dst_table.num_rows,
+            matches=not details,
+            source_count=src_count,
+            dest_count=dst_count,
             sample_size=compared,
             details=details,
         )
@@ -1449,26 +1483,36 @@ class DataMigrator:
 
 
 def _hash_table_content(table: pa.Table, columns: list[str]) -> str:
-    """SHA256 of *table*'s rows after sorting by *columns*.
+    """SHA256 of the *columns* of *table*, independent of row order.
 
-    The hash is row-order-independent (because we sort first) and
-    column-order-independent within each row (we sort dict items
+    Each row is hashed on its own and the row digests are sorted
+    before they are combined, so two tables with the same multiset of
+    rows hash the same whatever their row order. Nothing is sorted in
+    Arrow, so list, map and struct columns are fine. The hash is also
+    column-order-independent within each row (the items are sorted
     when serialising). Empty tables produce the SHA256 of the empty
     string for a stable sentinel value.
     """
     if table.num_rows == 0:
         return hashlib.sha256(b"").hexdigest()
-    # Sort by every column so two tables with the same multiset of
-    # rows hash the same.
-    sort_keys = [(c, "ascending") for c in columns]
-    ordered = table.sort_by(sort_keys)
-    h = hashlib.sha256()
-    for row in ordered.to_pylist():
+    digests = sorted(
         # Sort dict items so column-order changes in the schema
         # don't perturb the hash.
-        h.update(repr(sorted(row.items())).encode("utf-8"))
-        h.update(b"\n")
+        hashlib.sha256(repr(sorted(row.items())).encode("utf-8")).digest()
+        for row in table.select(columns).to_pylist()
+    )
+    h = hashlib.sha256()
+    for digest in digests:
+        h.update(digest)
     return h.hexdigest()
+
+
+_NAN = math.nan
+
+
+def _is_nan(value: Any) -> bool:
+    """Whether *value* is a float NaN."""
+    return isinstance(value, float) and math.isnan(value)
 
 
 def _group_hash_by_columns(
@@ -1490,7 +1534,9 @@ def _group_hash_by_columns(
     seen: set[tuple[Any, ...]] = set()
     distinct: list[tuple[Any, ...]] = []
     for row in pc_table.to_pylist():
-        key = tuple(row[c] for c in partition_cols)
+        # One shared NaN object, so NaN keys compare equal (tuples
+        # compare by identity first) on both sides of the comparison.
+        key = tuple(_NAN if _is_nan(row[c]) else row[c] for c in partition_cols)
         if key not in seen:
             seen.add(key)
             distinct.append(key)
@@ -1509,6 +1555,9 @@ def _group_hash_by_columns(
         for col, val in zip(partition_cols, key, strict=True):
             if val is None:
                 masks.append(pc.is_null(table[col]))
+            elif _is_nan(val):
+                # NaN equals nothing, itself included: select by is_nan.
+                masks.append(pc.is_nan(table[col]))
             else:
                 masks.append(pc.equal(table[col], val))
         mask = masks[0]

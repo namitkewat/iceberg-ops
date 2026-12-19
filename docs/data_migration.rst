@@ -40,7 +40,13 @@ blocking; data-dependent failures still raise inside
 atomic writes (``tmp`` file, ``fsync``, ``os.replace``). Disk I/O is
 lazy. A corrupt, unreadable or unsupported-version file raises
 ``CheckpointError`` (a ``RuntimeError``) with a remediation message.
-Single-writer model; one checkpoint file per migration job.
+Single-writer model; one checkpoint file per migration job. A run
+holds ``<checkpoint>.lock`` for its whole length (it is removed when
+the run ends, also when it fails), so a second run on the same
+checkpoint raises ``CheckpointError`` instead of writing every
+remaining batch twice. A process that was killed leaves the lock
+behind: once you are sure it is gone, remove the lock with
+``CheckpointStore.break_lock()`` or ``migrate-data --force-unlock``.
 
 ``DataMigrator`` wires the two together with a streaming loop: it
 reads the source at one snapshot, accumulates up to ``batch_rows``
@@ -97,7 +103,11 @@ when:
   explicit ``source_snapshot`` differs from it;
 * the destination's current history no longer holds a checkpointed
   batch's snapshots (it was rolled back): resuming would skip those
-  rows.
+  rows. This also holds when the rolled-back snapshots have since
+  been expired, as long as the job's starting snapshot still exists.
+  When expiry has removed that too, the history cannot be checked:
+  resume before you expire the destination's snapshots, and run
+  ``verify`` afterwards if you could not.
 
 ``CheckpointStore.reset()`` forgets which batches are already in the
 destination. When batches were committed, every refusal names the
@@ -178,9 +188,10 @@ destination; account for pre-existing rows or upserts yourself.
   CLI prints ``Verify error:`` and exits 1). Reads both tables in
   full.
 * ``"sample"`` -- compares the first ``sample_size`` rows of each side
-  after sorting. Reliable only when both tables fit in the sample or
-  the read order is the same on both sides; otherwise it can report a
-  false mismatch.
+  (independently of their order) and the total row counts. The
+  content check is reliable only when both tables fit in the sample
+  or the read order is the same on both sides; otherwise it can
+  report a false mismatch.
 
 Each method returns a ``VerificationResult`` with ``method``,
 ``matches``, ``source_count`` / ``dest_count`` (``row_count`` and
@@ -261,7 +272,10 @@ Key flags:
 * ``--upsert-keys`` -- comma-separated; required when
   ``--write-mode=upsert``.
 * ``--checkpoint`` -- path to the JSON checkpoint file. A second run
-  with the checkpoint of a completed migration exits 1.
+  with the checkpoint of a completed migration exits 1, and so does a
+  run while another one holds the checkpoint's lock.
+* ``--force-unlock`` -- remove a checkpoint lock left by a run that
+  was killed, then run. Only when no other run uses the checkpoint.
 * ``--column-mapping SRC:DST`` -- repeatable.
 * ``--dry-run`` -- pre-flight only: runs the checks and counts rows +
   bytes, does not write.

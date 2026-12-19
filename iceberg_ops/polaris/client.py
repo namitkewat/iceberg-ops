@@ -52,8 +52,12 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 logger = logging.getLogger(__name__)
+
+# Hosts for which a plain-http URL is accepted without opting in.
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 # Default OAuth2 scope used by Polaris. Lets every principal role granted
@@ -132,16 +136,24 @@ class PolarisClient:
     session : requests.Session-like, optional
         Inject a custom session for connection pooling or testing.
         Anything with the same ``request`` / ``post`` interface as
-        :class:`requests.Session` will work; tests use
-        :class:`iceberg_ops.testing.FakeSession` here.
+        :class:`requests.Session` will work (the client passes
+        ``auth`` and, for the token request, ``allow_redirects``);
+        tests use :class:`iceberg_ops.testing.FakeSession` here.
+    allow_insecure_http : bool, optional
+        Accept a ``base_url`` that is not ``https`` for a host other
+        than ``localhost`` / ``127.0.0.1`` / ``::1``. Default
+        ``False``: the token or client secret would travel
+        unencrypted.
 
     Raises
     ------
     ValueError
-        If neither ``token`` nor ``oauth2_credentials`` is provided,
-        or if both are, or if ``token`` is empty or contains
-        whitespace or control characters after stripping. The message
-        never includes the token.
+        If ``base_url`` is not ``https`` for a non-local host and
+        ``allow_insecure_http`` is ``False``, if neither ``token`` nor
+        ``oauth2_credentials`` is provided, or if both are, or if
+        ``token`` is empty or contains whitespace or control
+        characters after stripping. The message never includes the
+        token.
     ImportError
         At first HTTP call if ``requests`` is not installed (i.e.
         the user installed the base package without ``[polaris]``)
@@ -160,7 +172,20 @@ class PolarisClient:
         management_prefix: str = "/api/management/v1",
         timeout: float = 30.0,
         session: Any = None,
+        allow_insecure_http: bool = False,
     ) -> None:
+        parts = urlsplit(base_url)
+        if (
+            parts.scheme.lower() != "https"
+            and (parts.hostname or "").lower() not in _LOOPBACK_HOSTS
+            and not allow_insecure_http
+        ):
+            raise ValueError(
+                f"Polaris URL {base_url!r} is not https: the token or client secret "
+                "would be sent unencrypted. Use an https URL, or pass "
+                "allow_insecure_http=True (CLI: --allow-insecure-http) on a network "
+                "you trust."
+            )
         if (token is None) == (oauth2_credentials is None):
             raise ValueError(
                 "PolarisClient requires exactly one of `token` or "
@@ -235,7 +260,13 @@ class PolarisClient:
             "scope": self._oauth2_scope,
         }
         try:
-            response = session.post(url, data=data, timeout=self._timeout)
+            # No redirects: a 307 or 308 would re-send the form body,
+            # client secret included, to wherever the server points.
+            # ``auth`` is set so that requests does not look up the host
+            # in ~/.netrc and add credentials of its own.
+            response = session.post(
+                url, data=data, timeout=self._timeout, allow_redirects=False, auth=_no_auth
+            )
         except Exception as exc:  # connection failure, timeout, etc.
             # ``from None`` keeps the raw exception, which may carry the
             # request, out of tracebacks; the message is scrubbed.
@@ -247,7 +278,7 @@ class PolarisClient:
             raise PolarisError(
                 f"OAuth2 token request to {url} failed",
                 status_code=getattr(response, "status_code", None),
-                body=_body(response),
+                body=_scrub_body(response, (client_secret,)),
             )
         # The token response carries secrets, so error messages below
         # report its shape only - never its values.
@@ -306,6 +337,9 @@ class PolarisClient:
                 json=json_body,
                 headers=headers,
                 timeout=self._timeout,
+                # Without ``auth``, requests replaces the Bearer header
+                # with Basic credentials from a ~/.netrc entry for the host.
+                auth=_no_auth,
             )
         except Exception as exc:
             # The Authorization header can appear in the exception text
@@ -318,7 +352,7 @@ class PolarisClient:
             raise PolarisError(
                 f"Polaris {method} {url} returned {getattr(response, 'status_code', '?')}",
                 status_code=getattr(response, "status_code", None),
-                body=_body(response),
+                body=_scrub_body(response, self._secrets()),
             )
         # 204 No Content is legitimate for some calls.
         if getattr(response, "status_code", None) == 204:
@@ -327,7 +361,8 @@ class PolarisClient:
             return response.json()
         except ValueError as exc:
             raise PolarisError(
-                f"Polaris {method} {url} returned non-JSON body: {_body(response)!r}"
+                f"Polaris {method} {url} returned non-JSON body: "
+                f"{_scrub_body(response, self._secrets())!r}"
             ) from exc
 
     # ------------------------------------------------------------------
@@ -360,7 +395,7 @@ class PolarisClient:
         list of dict
             Raw policy dicts as returned by Polaris.
         """
-        path = f"/catalogs/{self.catalog}/namespaces/{_encode_ns(namespace)}/policies"
+        path = f"/catalogs/{_seg(self.catalog)}/namespaces/{_encode_ns(namespace)}/policies"
         body = self._request("GET", path)
         return _extract_list(body, "policies")
 
@@ -385,10 +420,13 @@ class PolarisClient:
             On HTTP failure or when the response body is not a JSON
             object.
         """
-        path = f"/catalogs/{self.catalog}/namespaces/{_encode_ns(namespace)}/policies/{name}"
+        path = (
+            f"/catalogs/{_seg(self.catalog)}/namespaces/{_encode_ns(namespace)}"
+            f"/policies/{_seg(name)}"
+        )
         body = self._request("GET", path)
         if not isinstance(body, dict):
-            raise PolarisError(f"Polaris get_policy({name!r}) returned non-object: {body!r}")
+            raise PolarisError(f"Polaris get_policy({name!r}) returned non-object: {_short(body)}")
         return body
 
     def list_applicable_policies_for_table(
@@ -414,8 +452,8 @@ class PolarisClient:
             Raw policy dicts (the resolved applicable set).
         """
         path = (
-            f"/catalogs/{self.catalog}/namespaces/{_encode_ns(namespace)}"
-            f"/tables/{table}/applicable-policies"
+            f"/catalogs/{_seg(self.catalog)}/namespaces/{_encode_ns(namespace)}"
+            f"/tables/{_seg(table)}/applicable-policies"
         )
         body = self._request("GET", path)
         return _extract_list(body, "applicable-policies")
@@ -438,7 +476,10 @@ class PolarisClient:
         list of dict
             Raw policy dicts (the resolved applicable set).
         """
-        path = f"/catalogs/{self.catalog}/namespaces/{_encode_ns(namespace)}/applicable-policies"
+        path = (
+            f"/catalogs/{_seg(self.catalog)}/namespaces/{_encode_ns(namespace)}"
+            "/applicable-policies"
+        )
         body = self._request("GET", path)
         return _extract_list(body, "applicable-policies")
 
@@ -457,8 +498,36 @@ def _encode_ns(namespace: str) -> str:
 
     Accepts both ``"db"`` and ``"db.subdb"`` forms; dots are
     translated to ``%1F`` so the URL works for nested namespaces too.
+    Each level is percent-encoded, so a name cannot add path segments
+    or a query string to the URL.
     """
-    return namespace.replace(".", "%1F")
+    return "%1F".join(_seg(level) for level in namespace.split("."))
+
+
+def _seg(value: str) -> str:
+    """Percent-encode *value* for use as one URL path segment.
+
+    Nothing is left unescaped: ``/``, ``?``, ``#`` and ``%`` in a
+    catalog, table or policy name stay inside their segment, and
+    ``..`` cannot climb out of it.
+    """
+    return quote(str(value), safe="")
+
+
+def _no_auth(request: Any) -> Any:
+    """Return *request* unchanged.
+
+    Passed as ``auth`` so that requests does not consult ``~/.netrc``:
+    for a request without ``auth`` it adds, or substitutes, the Basic
+    credentials it finds there for the host.
+    """
+    return request
+
+
+def _short(value: Any, limit: int = 500) -> str:
+    """``repr`` of *value*, cut to *limit* characters for an error message."""
+    text = repr(value)
+    return text if len(text) <= limit else text[:limit] + "..."
 
 
 def _is_header_safe(token: str) -> bool:
@@ -502,6 +571,16 @@ def _body(response: Any) -> str:
     return text_str[:1000] + ("..." if len(text_str) > 1000 else "")
 
 
+def _scrub_body(response: Any, secrets: tuple[str | None, ...]) -> str:
+    """Return the (truncated) response body with *secrets* replaced.
+
+    A server or proxy can echo a credential back in an error body.
+    Only values of eight characters or more are replaced: a shorter
+    one would also match ordinary words in the body.
+    """
+    return _scrub(_body(response), tuple(s for s in secrets if s and len(s) >= 8))
+
+
 def _extract_list(body: Any, key: str) -> list[dict[str, Any]]:
     """Extract a list from a Polaris response.
 
@@ -510,9 +589,8 @@ def _extract_list(body: Any, key: str) -> list[dict[str, Any]]:
     * ``{"<key>": [{...}, {...}]}`` - the standard envelope
     * ``[{...}, {...}]`` - bare array (some endpoints return this)
 
-    The helper also falls back to a singular form of the key and a
-    generic ``"items"`` / ``"data"`` envelope so the client tolerates
-    minor envelope-shape drift across Polaris releases.
+    The helper also falls back to a generic ``"items"`` / ``"data"``
+    envelope.
 
     Anything else raises :class:`PolarisError`.
     """
@@ -522,11 +600,8 @@ def _extract_list(body: Any, key: str) -> list[dict[str, Any]]:
         items = body.get(key)
         if isinstance(items, list):
             return [item for item in items if isinstance(item, dict)]
-        # Some Polaris versions use a different envelope key - try
-        # the singular form and a generic "items" as fallbacks before
-        # giving up.
-        for fallback in (key.rstrip("s"), "items", "data"):
+        for fallback in ("items", "data"):
             items = body.get(fallback)
             if isinstance(items, list):
                 return [item for item in items if isinstance(item, dict)]
-    raise PolarisError(f"Polaris response did not contain a list under {key!r}: {body!r}")
+    raise PolarisError(f"Polaris response did not contain a list under {key!r}: {_short(body)}")

@@ -911,3 +911,50 @@ class TestReadOnlyCommands:
         runner.history()
         assert sqlite_catalog.list_namespaces() == []
         assert "[pending]" in capsys.readouterr().out
+
+
+class TestDryRun:
+    """``rollback`` and ``stamp`` can show what they would do without doing it."""
+
+    def test_rollback_dry_run_changes_nothing(self, sqlite_catalog, capsys) -> None:
+        runner = MigrationRunner(
+            sqlite_catalog, namespace="ns", migrations_dir=SAMPLE_MIGRATIONS_DIR
+        )
+        runner.migrate()
+        applied = runner._history.get_applied_versions("ns")
+        columns = [f.name for f in sqlite_catalog.load_table("ns.products").schema().fields]
+        capsys.readouterr()
+
+        runner.rollback(target="0000", dry_run=True)
+
+        out = capsys.readouterr().out
+        lines = [line.strip() for line in out.splitlines() if "[would roll back]" in line]
+        # Newest first, as the real rollback would run them.
+        assert [line.split()[3] for line in lines] == sorted(applied, reverse=True)
+        assert "Nothing was changed." in out
+        assert runner._history.get_applied_versions("ns") == applied
+        table = sqlite_catalog.load_table("ns.products")
+        assert [f.name for f in table.schema().fields] == columns
+
+    def test_rollback_dry_run_still_reports_a_missing_file(self, sqlite_catalog, tmp_path) -> None:
+        d = tmp_path / "migrations"
+        path = _write_noop(d, "0001")
+        runner = MigrationRunner(sqlite_catalog, namespace="ns", migrations_dir=str(d))
+        runner.migrate()
+        path.unlink()
+        with pytest.raises(RuntimeError, match="not found"):
+            runner.rollback(dry_run=True)
+
+    def test_stamp_dry_run_writes_no_history(self, sqlite_catalog, capsys) -> None:
+        runner = MigrationRunner(
+            sqlite_catalog, namespace="ns", migrations_dir=SAMPLE_MIGRATIONS_DIR
+        )
+        runner.stamp(dry_run=True)
+
+        out = capsys.readouterr().out
+        assert out.count("[would stamp]") == 2
+        assert "Nothing was changed." in out
+        # Not even the history table was created.
+        assert not sqlite_catalog.namespace_exists(DEFAULT_META_NAMESPACE)
+        runner.stamp()
+        assert runner._history.get_applied_versions("ns") == {"0001", "0002"}

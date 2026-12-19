@@ -1080,8 +1080,11 @@ class TestIterFileRecords:
         )
 
         class _StubInspect:
-            def files(self):
+            def data_files(self):
                 return synthetic
+
+            def delete_files(self):
+                return synthetic.slice(0, 0)
 
         monkeypatch.setattr(type(tbl), "inspect", property(lambda self: _StubInspect()))
 
@@ -1094,6 +1097,61 @@ class TestIterFileRecords:
         assert result.files_before == n
         assert result.bytes_before == n * 1024 * 1024
         assert result.files_rewritten == n  # every file is below the 512 MB threshold
+
+
+class TestCompactionGuards:
+    def test_table_with_delete_files_is_refused(self, memory_catalog, monkeypatch):
+        """The docs said "do not run it on such tables"; now the code refuses."""
+        from pyiceberg.table.inspect import InspectTable
+
+        tbl = _make_table_multi_append(memory_catalog, "ns.t", appends=6)
+        tbl.refresh()
+        before = tbl.metadata_location
+        one_delete_file = tbl.inspect.data_files().slice(0, 1)
+        monkeypatch.setattr(InspectTable, "delete_files", lambda self: one_delete_file)
+
+        with pytest.raises(NotImplementedError, match="delete files or deletion vectors"):
+            compact_small_files_streaming(tbl, target_size_mb=512, min_file_count=3)
+        with pytest.raises(NotImplementedError, match=r"'ns\.t' has 1"):
+            compact_small_files_streaming(tbl, min_file_count=3, dry_run=True)
+
+        assert memory_catalog.load_table("ns.t").metadata_location == before
+
+    def test_second_run_does_not_rewrite_its_own_output(self, memory_catalog):
+        """Output files are below the target on disk; they must not re-qualify."""
+        tbl = _make_table_multi_append(memory_catalog, "ns.t", appends=6, rows_per=10)
+        # A tiny target: every buffer flush writes its own small file.
+        first = compact_small_files_streaming(tbl, target_size_mb=1, min_file_count=3)
+        assert first.skipped is False
+        tbl.refresh()
+        after_first = tbl.metadata_location
+        snapshots = len(tbl.metadata.snapshots)
+
+        second = compact_small_files_streaming(tbl, target_size_mb=1, min_file_count=1)
+
+        assert second.skipped is True
+        assert second.files_rewritten == 0
+        tbl.refresh()
+        assert tbl.metadata_location == after_first
+        assert len(tbl.metadata.snapshots) == snapshots
+
+    def test_new_small_files_make_the_partition_qualify_again(self, memory_catalog):
+        tbl = _make_table_multi_append(memory_catalog, "ns.t", appends=6, rows_per=10)
+        compact_small_files_streaming(tbl, target_size_mb=512, min_file_count=3)
+        tbl.refresh()
+        assert len(list(tbl.scan().plan_files())) == 1
+        rows = tbl.scan().to_arrow().num_rows
+        for _ in range(3):
+            tbl.append(tbl.scan().to_arrow().slice(0, 1))
+        tbl.refresh()
+        assert len(list(tbl.scan().plan_files())) == 4
+
+        result = compact_small_files_streaming(tbl, target_size_mb=512, min_file_count=3)
+
+        assert result.skipped is False
+        tbl.refresh()
+        assert len(list(tbl.scan().plan_files())) == 1
+        assert tbl.scan().to_arrow().num_rows == rows + 3
 
 
 # ---------------------------------------------------------------------------
@@ -1645,3 +1703,154 @@ class TestMaintenanceImports:
             for name, p in expiry_params.items()
             if name != "table"
         )
+
+
+class TestDeleteFilesAreNotDataFiles:
+    """A table with a real position-delete file."""
+
+    @staticmethod
+    def _table_with_delete_file(catalog):
+        tbl = _make_table_multi_append(catalog, "ns.t", appends=6)
+        tbl.refresh()
+        data_uri = tbl.inspect.data_files().column("file_path")[0].as_py()
+        _commit_position_delete(tbl, data_uri, positions=[0, 1])
+        tbl.refresh()
+        assert tbl.inspect.delete_files().num_rows == 1
+        return tbl
+
+    def test_compaction_refuses_the_table(self, memory_catalog):
+        tbl = self._table_with_delete_file(memory_catalog)
+        before = tbl.metadata_location
+        rows = tbl.scan().to_arrow().num_rows
+        with pytest.raises(NotImplementedError, match="delete files or deletion vectors"):
+            compact_small_files_streaming(tbl, target_size_mb=512, min_file_count=3)
+        tbl = memory_catalog.load_table("ns.t")
+        assert tbl.metadata_location == before
+        assert tbl.scan().to_arrow().num_rows == rows
+        assert _staged_compaction_files(tbl) == []
+
+    def test_health_report_counts_data_files_only(self, memory_catalog):
+        tbl = self._table_with_delete_file(memory_catalog)
+        report = table_health_report(tbl)
+        assert report.total_files == 6
+
+
+class TestHealthReportErrors:
+    def test_unreadable_file_listing_is_not_reported_as_an_empty_table(
+        self, memory_catalog, monkeypatch
+    ):
+        from pyiceberg.table.inspect import InspectTable
+
+        tbl = _make_table_multi_append(memory_catalog, "ns.t", appends=2)
+
+        def _broken(self):
+            raise OSError("manifest unreadable")
+
+        monkeypatch.setattr(InspectTable, "data_files", _broken)
+        with pytest.raises(OSError, match="manifest unreadable"):
+            table_health_report(tbl)
+
+    def test_table_without_a_snapshot_reports_zero_files(self, memory_catalog):
+        report = table_health_report(_make_table(memory_catalog, "ns.empty"))
+        assert report.total_files == 0
+        assert report.snapshot_count == 0
+
+
+class TestExpiryPerBranch:
+    """Retention is counted back from each branch head, not by time alone."""
+
+    @staticmethod
+    def _ids_oldest_first(tbl) -> list[int]:
+        return [
+            s.snapshot_id for s in sorted(tbl.metadata.snapshots, key=lambda s: s.timestamp_ms)
+        ]
+
+    def test_rollback_does_not_cost_main_its_history(self, memory_catalog):
+        """The dead snapshots are the newest; they must not use up min_snapshots."""
+        from iceberg_ops.core.utils import rollback_to_snapshot
+
+        tbl = _make_table_multi_append(memory_catalog, "ns.t", appends=5)
+        s1, s2, s3, s4, s5 = self._ids_oldest_first(tbl)
+        rollback_to_snapshot(tbl, s3)
+
+        result = expire_snapshots(tbl, max_age_hours=0, min_snapshots=2)
+
+        # main keeps its head and the snapshot before it; the two
+        # snapshots the rollback left behind expire with the oldest.
+        assert sorted(result.expired_ids) == sorted([s1, s4, s5])
+        tbl.refresh()
+        assert {s.snapshot_id for s in tbl.metadata.snapshots} == {s2, s3}
+        assert tbl.current_snapshot().snapshot_id == s3
+        assert tbl.scan().to_arrow().num_rows == 60
+
+    def test_each_branch_keeps_its_own_window(self, memory_catalog):
+        tbl = _make_table_multi_append(memory_catalog, "ns.t", appends=5)
+        _s1, _s2, s3, s4, _s5 = self._ids_oldest_first(tbl)
+        tbl.manage_snapshots().create_branch(s3, "audit", min_snapshots_to_keep=3).commit()
+
+        result = expire_snapshots(tbl, max_age_hours=0, min_snapshots=1, dry_run=True)
+
+        # main keeps s5; the audit branch keeps s3, s2 and s1 by its own setting.
+        assert result.expired_ids == [s4]
+        assert result.protected_ids == []
+
+    def test_branch_age_setting_takes_precedence(self, memory_catalog):
+        tbl = _make_table_multi_append(memory_catalog, "ns.t", appends=4)
+        _s1, s2, s3, _s4 = self._ids_oldest_first(tbl)
+        week_ms = 7 * 24 * 3_600_000
+        tbl.manage_snapshots().create_branch(s2, "slow", max_snapshot_age_ms=week_ms).commit()
+
+        result = expire_snapshots(tbl, max_age_hours=0, min_snapshots=1, dry_run=True)
+
+        # s2 and s1 are younger than the branch's week; s3 has nothing keeping it.
+        assert result.expired_ids == [s3]
+
+    def test_moved_branch_is_noticed_and_the_choice_is_made_again(
+        self, memory_catalog, monkeypatch
+    ):
+        """A rollback onto an expiring snapshot must not lose the branch."""
+        from iceberg_ops.core.utils import rollback_to_snapshot
+        from iceberg_ops.maintenance import snapshots as snapshots_module
+
+        tbl = _make_table_multi_append(memory_catalog, "ns.t", appends=4)
+        s1, s2, s3, _s4 = self._ids_oldest_first(tbl)
+        real = snapshots_module._expire_snapshot_ids
+        calls: list[list[int]] = []
+
+        def _rollback_first(table, snapshot_ids):
+            calls.append(list(snapshot_ids))
+            if len(calls) == 1:
+                # Another process rolls main back to a snapshot that
+                # this run has already chosen to expire.
+                rollback_to_snapshot(memory_catalog.load_table("ns.t"), s2)
+            real(table, snapshot_ids)
+
+        monkeypatch.setattr(snapshots_module, "_expire_snapshot_ids", _rollback_first)
+
+        result = expire_snapshots(tbl, max_age_hours=0, min_snapshots=1)
+
+        assert sorted(calls[0]) == sorted([s1, s2, s3])
+        assert len(calls) == 2
+        assert s2 not in result.expired_ids
+        tbl = memory_catalog.load_table("ns.t")
+        assert tbl.current_snapshot().snapshot_id == s2
+        assert "main" in tbl.metadata.refs
+        assert tbl.scan().to_arrow().num_rows == 40
+
+    def test_gives_up_after_repeated_conflicts(self, memory_catalog, monkeypatch):
+        from pyiceberg.exceptions import CommitFailedException
+
+        from iceberg_ops.maintenance import snapshots as snapshots_module
+
+        tbl = _make_table_multi_append(memory_catalog, "ns.t", appends=3)
+        attempts: list[int] = []
+
+        def _always_conflict(table, snapshot_ids):
+            attempts.append(len(snapshot_ids))
+            raise CommitFailedException("Requirement failed: branch main has changed")
+
+        monkeypatch.setattr(snapshots_module, "_expire_snapshot_ids", _always_conflict)
+        with pytest.raises(CommitFailedException):
+            expire_snapshots(tbl, max_age_hours=0, min_snapshots=1)
+        assert len(attempts) == 3
+        assert len(memory_catalog.load_table("ns.t").metadata.snapshots) == 3

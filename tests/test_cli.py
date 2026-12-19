@@ -753,6 +753,7 @@ class TestRunPoliciesCli:
             main,
             [
                 "run-policies",
+                "--yes",
                 "--polaris-url",
                 "https://x",
                 "--polaris-catalog",
@@ -774,6 +775,7 @@ class TestRunPoliciesCli:
             main,
             [
                 "run-policies",
+                "--yes",
                 "--polaris-url",
                 "https://x",
                 "--polaris-catalog",
@@ -797,6 +799,7 @@ class TestRunPoliciesCli:
             main,
             [
                 "run-policies",
+                "--yes",
                 "--polaris-url",
                 "https://x",
                 "--polaris-catalog",
@@ -823,7 +826,7 @@ class TestRunPoliciesCli:
         # friendly message and exits 0. The catalog isn't consulted.
         from iceberg_ops import polaris as polaris_pkg
 
-        def fake_fetch(_client, _ns, _tbl):
+        def fake_fetch(_client, _ns, _tbl, **_kwargs):
             return []
 
         monkeypatch.setattr(polaris_pkg, "fetch_table_policies", fake_fetch)
@@ -833,6 +836,7 @@ class TestRunPoliciesCli:
             main,
             [
                 "run-policies",
+                "--yes",
                 "--polaris-url",
                 "https://x",
                 "--polaris-catalog",
@@ -855,7 +859,7 @@ class TestRunPoliciesCli:
         from iceberg_ops import polaris as polaris_pkg
         from iceberg_ops.polaris import Policy
 
-        def fake_fetch(_client, _ns, _tbl):
+        def fake_fetch(_client, _ns, _tbl, **_kwargs):
             return [
                 Policy(
                     name="snap",
@@ -897,6 +901,7 @@ class TestRunPoliciesCli:
             main,
             [
                 "run-policies",
+                "--yes",
                 "--polaris-url",
                 "https://x",
                 "--polaris-catalog",
@@ -1650,6 +1655,37 @@ class TestMigrateDataValidation:
         assert "Traceback" not in second.output
         assert isinstance(second.exception, SystemExit)
 
+    def test_locked_checkpoint_is_refused_until_force_unlock(self, cli_cwd: Path) -> None:
+        """A lock left by a killed run blocks the next run; --force-unlock clears it."""
+        _seed_items(cli_cwd)
+        lock = cli_cwd / "checkpoint.json.lock"
+        lock.write_text('{"pid": 1, "host": "elsewhere", "locked_at": "t"}', encoding="utf-8")
+        args = [*_MIGRATE_DATA, "--checkpoint", "checkpoint.json"]
+
+        refused = CliRunner().invoke(main, args)
+        assert refused.exit_code == 1, refused.output
+        assert "in use by another run" in refused.output
+        assert "--force-unlock" in refused.output
+        assert lock.exists()
+        assert _row_count(cli_cwd, "ns.items_dst") == 0
+
+        # A dry run does not use the checkpoint, so it leaves the lock alone.
+        dry = CliRunner().invoke(main, [*args, "--force-unlock", "--dry-run"])
+        assert dry.exit_code == 0, dry.output
+        assert lock.exists()
+
+        forced = CliRunner().invoke(main, [*args, "--force-unlock"])
+        assert forced.exit_code == 0, forced.output
+        assert "Removed checkpoint lock" in forced.output + forced.stderr
+        assert "Done: 3 rows" in forced.output
+        assert not lock.exists()
+
+    def test_force_unlock_needs_a_checkpoint(self, cli_cwd: Path) -> None:
+        _seed_items(cli_cwd)
+        result = CliRunner().invoke(main, [*_MIGRATE_DATA, "--force-unlock"])
+        assert result.exit_code == 2, result.output
+        assert "--force-unlock needs --checkpoint" in result.output
+
     def test_missing_transforms_extra_clean_error(
         self, cli_cwd: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1997,6 +2033,7 @@ _RUN_POLICIES = [
     "t",
     "--catalog",
     "sqlite",
+    "--yes",
 ]
 
 
@@ -2005,7 +2042,7 @@ def no_policies(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make Polaris report no applicable policies (no network)."""
     from iceberg_ops import polaris as polaris_pkg
 
-    monkeypatch.setattr(polaris_pkg, "fetch_table_policies", lambda *_args: [])
+    monkeypatch.setattr(polaris_pkg, "fetch_table_policies", lambda *_args, **_kwargs: [])
 
 
 class TestRunPoliciesFence:
@@ -2050,12 +2087,29 @@ class TestRunPoliciesFence:
         assert result.exit_code == 0, result.output
         assert "No applicable policies" in result.output
 
-    def test_http_non_loopback_warns(self, cli_cwd: Path, no_policies: None) -> None:
+    def test_http_non_loopback_is_refused(self, cli_cwd: Path, no_policies: None) -> None:
         args = [*_RUN_POLICIES, "--polaris-token", "t"]
+        args[2] = "http://polaris.example.com"
+        result = CliRunner().invoke(main, args)
+        assert result.exit_code == 2, result.output
+        assert "is not https" in result.output
+        assert "--allow-insecure-http" in result.output
+
+    def test_http_non_loopback_with_opt_in_warns(self, cli_cwd: Path, no_policies: None) -> None:
+        args = [*_RUN_POLICIES, "--polaris-token", "t", "--allow-insecure-http"]
         args[2] = "http://polaris.example.com"
         result = CliRunner().invoke(main, args)
         assert result.exit_code == 0, result.output
         assert "plain http; credentials are sent unencrypted" in result.stderr
+
+    def test_real_run_needs_yes(self, cli_cwd: Path, no_policies: None) -> None:
+        args = [a for a in _RUN_POLICIES if a != "--yes"] + ["--polaris-token", "t"]
+        refused = CliRunner().invoke(main, args)
+        assert refused.exit_code == 2, refused.output
+        assert "--dry-run" in refused.output and "--yes" in refused.output
+        # A dry run needs no confirmation.
+        dry = CliRunner().invoke(main, [*args, "--dry-run"])
+        assert dry.exit_code == 0, dry.output
 
     @pytest.mark.parametrize(
         "url", ["http://localhost:8181", "http://127.0.0.1:8181", "http://[::1]:8181"]
@@ -2155,3 +2209,50 @@ class TestExpectedErrorMapping:
         assert result.exit_code == 1, result.output
         assert "already exists and was left unchanged" in result.output
         assert existing.read_text(encoding="utf-8") == "# hand-written\n"
+
+
+class TestRunPoliciesUnreadable:
+    """Policies that exist but cannot be read are a failure, not "nothing to do"."""
+
+    def test_only_unreadable_policies_exit_non_zero(
+        self, cli_cwd: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from iceberg_ops import polaris as polaris_pkg
+
+        def fake_fetch(_client, _ns, _tbl, *, unparseable=None):
+            assert unparseable is not None
+            unparseable.append("Polaris policy missing required field(s): {'name': 'p'}")
+            return []
+
+        monkeypatch.setattr(polaris_pkg, "fetch_table_policies", fake_fetch)
+        result = CliRunner().invoke(main, [*_RUN_POLICIES, "--polaris-token", "t"])
+        assert result.exit_code == 2, result.output
+        assert "No applicable policies" not in result.output
+        assert "unreadable policy" in result.stderr
+        assert "could not be read; nothing was dispatched" in result.stderr
+
+
+class TestRollbackAndStampDryRun:
+    def test_rollback_dry_run_lists_and_keeps_everything(self, cli_cwd: Path) -> None:
+        _write_migrations(cli_cwd / "migrations", 2)
+        runner = CliRunner()
+        assert runner.invoke(main, [*_SQLITE_ARGS, "migrate"]).exit_code == 0
+
+        result = runner.invoke(main, [*_SQLITE_ARGS, "rollback", "--steps", "2", "--dry-run"])
+
+        assert result.exit_code == 0, result.output
+        assert result.output.count("[would roll back]") == 2
+        assert "Nothing was changed." in result.output
+        status = runner.invoke(main, [*_SQLITE_ARGS, "status"])
+        assert set(_statuses(status.output).values()) == {"applied"}
+
+    def test_stamp_dry_run_lists_and_writes_nothing(self, cli_cwd: Path) -> None:
+        _write_migrations(cli_cwd / "migrations", 2)
+        runner = CliRunner()
+
+        result = runner.invoke(main, [*_SQLITE_ARGS, "stamp", "--dry-run"])
+
+        assert result.exit_code == 0, result.output
+        assert result.output.count("[would stamp]") == 2
+        status = runner.invoke(main, [*_SQLITE_ARGS, "status"])
+        assert set(_statuses(status.output).values()) == {"pending"}

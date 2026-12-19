@@ -417,7 +417,16 @@ class SchemaReconciler:
 
             # Destination column has no source counterpart.
             policy = self.on_missing_in_source
-            if policy == "error":
+            if policy != "error" and not dest_nullable.get(dest_name, True):
+                # Fail at plan time: the first write would reject the
+                # batch, after the pre-flight schema changes had run.
+                errors.append(
+                    f"destination column {dest_name!r} is required (NOT NULL) and has "
+                    f"no source counterpart, so on_missing_in_source={policy!r} cannot "
+                    "satisfy it; map a source column to it with column_mapping, or "
+                    "make the destination column optional."
+                )
+            elif policy == "error":
                 errors.append(
                     f"destination column {dest_name!r} has no source "
                     "counterpart; pass on_missing_in_source='null' or "

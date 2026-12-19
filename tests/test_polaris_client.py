@@ -236,7 +236,7 @@ class TestPolarisClientAuth:
 
     def test_token_endpoint_failure_never_echoes_client_secret(self) -> None:
         class _EchoSession(FakeSession):
-            def post(self, url, *, data=None, timeout=None):
+            def post(self, url, *, data=None, timeout=None, **kwargs):
                 raise OSError(f"proxy rejected body {data!r}")
 
         c = PolarisClient(
@@ -418,20 +418,17 @@ class TestPolarisClientResponseShapes:
         with pytest.raises(PolarisError, match="did not contain a list"):
             self._client(sess).list_policies("ns")
 
-    def test_envelope_with_singular_key_fallback(self) -> None:
-        # Some Polaris versions return "policy" (singular) as the
-        # envelope key. The client falls back to it before giving up.
+    def test_unknown_envelope_key_raises_with_a_bounded_message(self) -> None:
         sess = FakeSession()
         sess.register(
             "GET",
             "/policies",
-            FakeResponse(
-                json_body={"policie": [{"name": "p1", "type": "system.snapshot-expiry"}]}
-            ),
+            FakeResponse(json_body={"policy": [{"name": "p" * 5000}]}),
         )
-        result = self._client(sess).list_policies("ns")
-        assert len(result) == 1
-        assert result[0]["name"] == "p1"
+        with pytest.raises(PolarisError, match="did not contain a list") as excinfo:
+            self._client(sess).list_policies("ns")
+        # The body is quoted, but cut: a large payload does not flood the log.
+        assert len(str(excinfo.value)) < 700
 
     def test_envelope_items_fallback(self) -> None:
         sess = FakeSession()
@@ -575,3 +572,97 @@ class TestRequestsImportError:
         # _ensure_session triggers the import; trigger via list_policies.
         with pytest.raises(ImportError, match=r"iceberg-ops\[polaris\]"):
             c.list_policies("ns")
+
+
+# ===========================================================================
+# Transport hardening
+# ===========================================================================
+
+
+class TestPolarisClientHardening:
+    @pytest.mark.parametrize(
+        "url", ["http://polaris.example.com", "http://10.0.0.5:8181", "ftp://polaris.example.com"]
+    )
+    def test_non_https_url_for_a_remote_host_is_refused(self, url: str) -> None:
+        with pytest.raises(ValueError, match="is not https") as excinfo:
+            PolarisClient(url, "cat", token="SUPERSECRETTOKEN123")
+        assert "allow_insecure_http=True" in str(excinfo.value)
+        assert "SUPERSECRETTOKEN123" not in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        "url", ["http://localhost:8181", "http://127.0.0.1:8181", "http://[::1]:8181"]
+    )
+    def test_plain_http_to_a_local_host_is_accepted(self, url: str) -> None:
+        assert PolarisClient(url, "cat", token="t").base_url == url
+
+    def test_plain_http_can_be_allowed_explicitly(self) -> None:
+        c = PolarisClient("http://polaris.internal", "cat", token="t", allow_insecure_http=True)
+        assert c.base_url == "http://polaris.internal"
+
+    def test_token_request_does_not_follow_redirects(self) -> None:
+        """A 307/308 would re-send the client secret to the redirect target."""
+        sess = FakeSession()
+        sess.register(
+            "POST", "/oauth/tokens", FakeResponse(status_code=307, text="moved elsewhere")
+        )
+        c = PolarisClient("https://x", "cat", oauth2_credentials=("id", "secret"), session=sess)
+        with pytest.raises(PolarisError, match="OAuth2 token request") as excinfo:
+            c.list_policies("ns")
+        assert excinfo.value.status_code == 307
+        token_call = sess.calls[0]
+        assert token_call["allow_redirects"] is False
+        # Only the token request was made: nothing was sent anywhere else.
+        assert len(sess.calls) == 1
+
+    def test_requests_carry_an_auth_hook_so_netrc_is_not_consulted(self) -> None:
+        sess = FakeSession()
+        sess.register("POST", "/oauth/tokens", FakeResponse(json_body={"access_token": "tok"}))
+        sess.register("GET", "/policies", FakeResponse(json_body={"policies": []}))
+        c = PolarisClient("https://x", "cat", oauth2_credentials=("id", "secret"), session=sess)
+        c.list_policies("ns")
+        token_call, api_call = sess.calls
+        for call in (token_call, api_call):
+            assert callable(call["auth"])
+            marker = object()
+            assert call["auth"](marker) is marker  # the hook changes nothing
+        assert api_call["headers"]["Authorization"] == "Bearer tok"
+
+    @pytest.mark.parametrize(
+        ("table", "encoded"),
+        [
+            ("../../principals", "..%2F..%2Fprincipals"),
+            ("t?x=1#frag", "t%3Fx%3D1%23frag"),
+            ("a b%2Fc", "a%20b%252Fc"),
+        ],
+    )
+    def test_names_cannot_add_path_segments_or_a_query(self, table: str, encoded: str) -> None:
+        sess = FakeSession()
+        sess.register("GET", "/applicable-policies", FakeResponse(json_body=[]))
+        c = PolarisClient("https://x", "my cat", token="t", session=sess)
+        c.list_applicable_policies_for_table("db/evil.sub", table)
+        url = sess.calls[0]["url"]
+        assert url == (
+            "https://x/api/management/v1/catalogs/my%20cat/namespaces/db%2Fevil%1Fsub"
+            f"/tables/{encoded}/applicable-policies"
+        )
+
+    def test_policy_name_is_encoded(self) -> None:
+        sess = FakeSession()
+        sess.register("GET", "/policies/", FakeResponse(json_body={"name": "x"}))
+        c = PolarisClient("https://x", "cat", token="t", session=sess)
+        c.get_policy("ns", "../other/policy")
+        assert sess.calls[0]["url"].endswith("/namespaces/ns/policies/..%2Fother%2Fpolicy")
+
+    def test_error_body_does_not_echo_a_real_length_credential(self) -> None:
+        sess = FakeSession()
+        sess.register(
+            "GET",
+            "/policies",
+            FakeResponse(status_code=401, text="invalid token SUPERSECRETTOKEN123 presented"),
+        )
+        c = PolarisClient("https://x", "cat", token="SUPERSECRETTOKEN123", session=sess)
+        with pytest.raises(PolarisError) as excinfo:
+            c.list_policies("ns")
+        assert "SUPERSECRETTOKEN123" not in (excinfo.value.body or "")
+        assert "SUPERSECRETTOKEN123" not in str(excinfo.value)
+        assert "invalid token *** presented" in (excinfo.value.body or "")

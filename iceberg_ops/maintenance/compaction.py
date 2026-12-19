@@ -85,10 +85,11 @@ def _iter_file_records(
     Stream ``{path, size_bytes, record_count, partition, spec_id}``
     records for each data file.
 
-    Iterates ``table.inspect.files()`` via
-    ``to_batches(max_chunksize=batch_size)``. ``inspect.files()``
-    itself builds one Python dict per file, so memory still grows with
-    the file count; this iterator only avoids a second full copy.
+    Iterates ``table.inspect.data_files()`` via
+    ``to_batches(max_chunksize=batch_size)``. Delete files are not
+    listed. ``inspect.data_files()`` itself builds one Python dict per
+    file, so memory still grows with the file count; this iterator only
+    avoids a second full copy.
 
     The caller is responsible for ``table.refresh()`` before calling
     this helper - the iterator is otherwise pure.
@@ -109,7 +110,7 @@ def _iter_file_records(
         current snapshot. ``partition`` is the struct of partition
         values for the file (empty dict for unpartitioned tables).
     """
-    files_arrow = table.inspect.files()
+    files_arrow = table.inspect.data_files()
     for batch in files_arrow.to_batches(max_chunksize=batch_size):
         paths = batch.column("file_path")
         sizes = batch.column("file_size_in_bytes")
@@ -273,6 +274,14 @@ def _flush_buffer(
     return int(table.num_rows)
 
 
+_COMPACTED_PREFIX = "_iceberg_ops_compacted_"
+
+
+def _is_compaction_output(path: str) -> bool:
+    """Whether *path* names a data file an earlier compaction wrote."""
+    return path.replace(chr(92), "/").rsplit("/", 1)[-1].startswith(_COMPACTED_PREFIX)
+
+
 def _remove_staged_files(paths: list[str]) -> None:
     """Best-effort removal of staged Parquet files that were never committed."""
     for p in paths:
@@ -295,15 +304,19 @@ def compact_small_files_streaming(
     Partition-aware compaction of small data files.
 
     Reads each qualifying partition through a PyArrow
-    ``RecordBatchReader``, writes pre-staged Parquet files of roughly
-    ``target_size_mb``, then swaps them in with a single PyIceberg
-    transaction.
+    ``RecordBatchReader``, writes pre-staged Parquet files (one per
+    ``target_size_mb`` of in-memory Arrow data, so usually smaller than
+    that on disk once compressed), then swaps them in with a single
+    PyIceberg transaction.
 
     Algorithm
     ---------
-    1. Read ``inspect.files()`` to collect, per partition, the list
-       of small files (size < ``target_size_mb``) and total bytes.
-    2. For each partition with at least ``min_file_count`` small files:
+    1. Read ``inspect.data_files()`` to collect, per partition, the
+       list of small files (size < ``target_size_mb``) and total bytes.
+    2. For each partition with at least ``min_file_count`` small files
+       that an earlier compaction did not write (its own output files
+       are usually below ``target_size_mb`` on disk; counting them
+       would rewrite the partition again on every run):
 
        a. Open ``table.scan(row_filter=<partition predicate>)
           .to_arrow_batch_reader()``.
@@ -417,6 +430,17 @@ def compact_small_files_streaming(
             f"Only local filesystems (file://) are currently implemented."
         )
 
+    delete_files = table.inspect.delete_files().num_rows
+    if delete_files:
+        # The rewrite reads rows with the deletes applied but leaves the
+        # delete files in the table, where they would be counted and
+        # applied again. Refuse instead of producing that state.
+        raise NotImplementedError(
+            f"Streaming compaction does not support tables with delete files or "
+            f"deletion vectors; '{'.'.join(table.name())}' has {delete_files}. "
+            "Compact it with an engine that rewrites delete files."
+        )
+
     threshold_bytes = target_size_mb * 1024 * 1024
     spec_fields = list(table.spec().fields)
     schema = table.schema()
@@ -435,6 +459,9 @@ def compact_small_files_streaming(
     total_bytes = 0
     small_files_by_partition: dict[tuple[tuple[str, object], ...], list[dict[str, object]]] = {}
 
+    # Small files an earlier compaction did not write, per partition.
+    new_small_files: dict[tuple[tuple[str, object], ...], int] = {}
+
     for rec in _iter_file_records(table):
         total_files += 1
         size = int(rec["size_bytes"])  # type: ignore[arg-type]
@@ -443,10 +470,12 @@ def compact_small_files_streaming(
             partition = rec["partition"] or {}
             key = _partition_key(partition)  # type: ignore[arg-type]
             small_files_by_partition.setdefault(key, []).append(rec)
+            if not _is_compaction_output(str(rec["path"])):
+                new_small_files[key] = new_small_files.get(key, 0) + 1
 
     qualifying: list[tuple[tuple[tuple[str, object], ...], list[dict[str, object]]]] = []
     for key, files in small_files_by_partition.items():
-        if len(files) < min_file_count:
+        if new_small_files.get(key, 0) < min_file_count:
             continue
         # All Identity? (skip non-identity for now.)
         sample_partition = files[0]["partition"] or {}
@@ -552,7 +581,7 @@ def compact_small_files_streaming(
                 buffer.append(batch)
                 buffer_bytes += batch.nbytes
                 if buffer_bytes >= threshold_bytes:
-                    fname = f"_iceberg_ops_compacted_{job_uuid}_{part_idx}_{seq}.parquet"
+                    fname = f"{_COMPACTED_PREFIX}{job_uuid}_{part_idx}_{seq}.parquet"
                     local_path = os.path.join(local_dir, fname)
                     _flush_buffer(buffer, output_path=local_path, sort_keys=sort_keys)
                     staged_local_paths.append(local_path)
@@ -562,7 +591,7 @@ def compact_small_files_streaming(
                     seq += 1
 
             if buffer:
-                fname = f"_iceberg_ops_compacted_{job_uuid}_{part_idx}_{seq}.parquet"
+                fname = f"{_COMPACTED_PREFIX}{job_uuid}_{part_idx}_{seq}.parquet"
                 local_path = os.path.join(local_dir, fname)
                 _flush_buffer(buffer, output_path=local_path, sort_keys=sort_keys)
                 staged_local_paths.append(local_path)

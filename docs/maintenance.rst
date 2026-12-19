@@ -13,9 +13,14 @@ The four helpers
 
 * :py:func:`iceberg_ops.maintenance.compact_small_files_streaming` --
   per-partition compaction. Reads each qualifying partition via
-  ``Table.scan().to_arrow_batch_reader``, writes pre-staged Parquet
-  files of roughly ``target_size_mb``, then commits one PyIceberg
-  transaction (overwrite per touched partition + ``add_files``). The
+  ``Table.scan().to_arrow_batch_reader``, writes one pre-staged Parquet
+  file per ``target_size_mb`` of in-memory Arrow data (so usually
+  smaller than that on disk), then commits one PyIceberg
+  transaction (overwrite per touched partition + ``add_files``). A
+  partition qualifies when it has at least ``min_file_count`` small
+  files that an earlier compaction did not write, so a second run
+  right after the first changes nothing. A table with delete files or
+  deletion vectors is refused (``NotImplementedError``). The
   rewritten files keep their Iceberg field IDs. As a side effect,
   PyIceberg's ``add_files`` sets the table property
   ``schema.name-mapping.default`` if it is not set yet.
@@ -29,11 +34,18 @@ The four helpers
   grows with the number and size of files per partition.
 
 * :py:func:`iceberg_ops.maintenance.expire_snapshots` -- max-age +
-  min-count snapshot expiry via PyIceberg's
-  ``Table.maintenance.expire_snapshots()``. All arguments after
-  ``table`` are keyword-only. Branch and tag heads (including the
-  current snapshot) are never expired; those old enough to expire are
-  reported in ``protected_ids``. Unset arguments fall back to the table's
+  min-count snapshot expiry. All arguments after ``table`` are
+  keyword-only. Retention follows the Iceberg rules per branch:
+  counting back from each branch head, a snapshot is kept while it is
+  among the newest ``min_snapshots`` of that branch or younger than
+  ``max_age_hours`` (a branch's own retention settings take
+  precedence). A snapshot no branch reaches any more, such as one left
+  behind by a rollback, expires once it is older than
+  ``max_age_hours``. Branch and tag heads are never expired; a head
+  that is kept only because a ref points at it is
+  reported in ``protected_ids``. The commit asserts that no branch or
+  tag moved since the snapshots were chosen and chooses again if one
+  did. Unset arguments fall back to the table's
   ``history.expire.max-snapshot-age-ms`` and
   ``history.expire.min-snapshots-to-keep`` properties (as written by
   ``MigrationContext.set_snapshot_retention``), then to the Iceberg
@@ -66,9 +78,11 @@ The four helpers
   against a location shared with another table.
 
 * :py:func:`iceberg_ops.maintenance.table_health_report` -- read-only
-  diagnostic. File sizes are aggregated with ``pyarrow.compute``, but
-  the input comes from ``inspect.files()``, which builds one Python
-  dict per file, so cost grows with the file count. Returns a
+  diagnostic. Data-file sizes are aggregated with ``pyarrow.compute``
+  (delete files are not counted), but the input comes from
+  ``inspect.data_files()``, which builds one Python dict per file, so
+  cost grows with the file count. An error while listing the files is
+  raised, not reported as an empty table. Returns a
   ``TableHealthReport`` with file counts and sizes, snapshot count,
   oldest-snapshot age, small-file count, and a list of human-readable
   recommendations.
@@ -214,15 +228,15 @@ Known limitations
   those appends are preserved and counted in ``files_after``.
 * Compaction supports Identity-transformed partitions (and
   unpartitioned tables) only; other partitions are skipped.
-* Snapshot expiry is metadata-only. It also commits without asserting
-  the table's refs (a PyIceberg limitation), so do not create tags
-  while an expiry runs.
+* Snapshot expiry is metadata-only. Its commit asserts the branches
+  and tags that existed when the snapshots were chosen; a tag or
+  branch created on an expiring snapshot in between cannot be
+  asserted and is dropped with it, so do not create refs on old
+  snapshots while an expiry runs.
 * Delete files and v3 deletion vectors are out of scope. Compaction
-  and the health report read ``inspect.files()``, which lists delete
-  files next to data files, and neither checks for them: do not run
-  compaction on a table that has position or equality delete files or
-  deletion vectors. Orphan cleanup keeps every delete file the
-  metadata references.
+  refuses a table that has position or equality delete files or
+  deletion vectors, and the health report counts data files only.
+  Orphan cleanup keeps every delete file the metadata references.
 
 Filesystem support matrix
 -------------------------

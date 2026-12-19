@@ -252,9 +252,8 @@ properties, shipped as a Python library and CLI on top of PyIceberg.
 
 - a query engine or a managed maintenance service;
 - a merge-on-read writer: the rewrites it performs are copy-on-write, and
-  it does not write delete files or deletion vectors. Compaction does not
-  support tables that already contain them and does not check for them,
-  so do not run it on such tables;
+  it does not write delete files or deletion vectors. Compaction refuses
+  a table that already contains them;
 - a lock service: concurrent runs for one namespace are not guarded. A
   second concurrent run is detected when it records history
   (`ConcurrentMigrationError`), but its `upgrade()` may already have run.

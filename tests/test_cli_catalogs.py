@@ -613,12 +613,15 @@ class TestCommandCatalogNames:
                 "config": {"max_snapshot_age_days": 1, "min_snapshot_to_keep": 1},
             },
         )
-        monkeypatch.setattr(polaris_pkg, "fetch_table_policies", lambda *_args: [policy])
+        monkeypatch.setattr(
+            polaris_pkg, "fetch_table_policies", lambda *_args, **_kwargs: [policy]
+        )
 
         result = CliRunner().invoke(
             main,
             [
                 "run-policies",
+                "--yes",
                 "--polaris-url",
                 "https://polaris.example.com",
                 "--polaris-catalog",

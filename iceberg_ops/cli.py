@@ -1159,8 +1159,14 @@ def migrate(ctx, target):
     callback=_normalize_target,
     help=f"Roll back until this version is the latest applied. {_TARGET_HELP}",
 )
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="List the migrations that would be rolled back; change nothing.",
+)
 @click.pass_context
-def rollback(ctx, steps, target):
+def rollback(ctx, steps, target, dry_run):
     """Roll back applied migrations."""
     _ensure_utf8_stdio()
     if steps is not None and target is not None:
@@ -1168,7 +1174,7 @@ def rollback(ctx, steps, target):
     runner = _build_runner(ctx.obj)
     # NotImplementedError (a downgrade() that cannot undo) is a RuntimeError.
     with _runner_errors():
-        runner.rollback(steps=steps or 1, target=target)
+        runner.rollback(steps=steps or 1, target=target, dry_run=dry_run)
 
 
 @main.command()
@@ -1179,8 +1185,14 @@ def rollback(ctx, steps, target):
     callback=_normalize_target,
     help=f"Mark migrations applied up to (and including) this version. {_TARGET_HELP}",
 )
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="List the migrations that would be stamped; change nothing.",
+)
 @click.pass_context
-def stamp(ctx, target):
+def stamp(ctx, target, dry_run):
     """Mark migrations as applied without running them.
 
     Used to adopt iceberg-ops on an existing Iceberg deployment whose
@@ -1194,7 +1206,7 @@ def stamp(ctx, target):
     _ensure_utf8_stdio()
     runner = _build_runner(ctx.obj)
     with _runner_errors():
-        runner.stamp(target=target)
+        runner.stamp(target=target, dry_run=dry_run)
 
 
 @main.command()
@@ -1389,6 +1401,15 @@ def _load_table(
     help="Checkpoint JSON path for resumability.",
 )
 @click.option(
+    "--force-unlock",
+    is_flag=True,
+    default=False,
+    help=(
+        "Remove a checkpoint lock left by a run that was killed, then run. "
+        "Only when no other run uses the checkpoint."
+    ),
+)
+@click.option(
     "--column-mapping",
     multiple=True,
     metavar="SRC:DST",
@@ -1458,6 +1479,7 @@ def migrate_data(
     write_mode: str,
     upsert_keys: str | None,
     checkpoint: str | None,
+    force_unlock: bool,
     column_mapping: tuple[str, ...],
     on_missing_in_source: str,
     on_missing_in_dest: str,
@@ -1574,8 +1596,13 @@ def migrate_data(
 
     # Checkpoint - only when explicitly requested.
     checkpoint_store: CheckpointStore | None = None
+    if force_unlock and not checkpoint:
+        raise click.UsageError("--force-unlock needs --checkpoint.")
     if checkpoint:
         checkpoint_store = CheckpointStore(checkpoint)
+        # A dry run does not use the checkpoint, so it leaves the lock alone.
+        if force_unlock and not dry_run and checkpoint_store.break_lock():
+            click.echo(f"Removed checkpoint lock {checkpoint_store.lock_path}.", err=True)
 
     def _progress(rows_done: int, _total: int | None) -> None:
         if not quiet and not dry_run:
@@ -1753,6 +1780,18 @@ _ARGV_SECRET_HELP = "Prefer the env var: argv is visible in process listings and
     default=False,
     help="Forward dry_run=True to each maintenance op (no mutations).",
 )
+@click.option(
+    "--yes",
+    is_flag=True,
+    default=False,
+    help="Confirm a real run. Required unless --dry-run is given.",
+)
+@click.option(
+    "--allow-insecure-http",
+    is_flag=True,
+    default=False,
+    help="Accept a plain-http --polaris-url for a non-local host (credentials unencrypted).",
+)
 def run_policies(
     polaris_url: str,
     polaris_catalog: str,
@@ -1767,6 +1806,8 @@ def run_policies(
     db_path: str | None,
     warehouse: str | None,
     dry_run: bool,
+    yes: bool,
+    allow_insecure_http: bool,
 ) -> None:
     """[experimental] Fetch Polaris policies for a table and dispatch each one.
 
@@ -1787,7 +1828,8 @@ def run_policies(
     flags for secrets.
 
     Use ``--dry-run`` to forward ``dry_run=True`` to each
-    maintenance op so the table is not mutated.
+    maintenance op so the table is not mutated. A real run changes
+    the table (it expires snapshots) and needs ``--yes``.
     """
     _ensure_utf8_stdio()
     click.echo(f"Warning: {_EXPERIMENTAL_POLICIES}", err=True)
@@ -1811,9 +1853,15 @@ def run_policies(
         raise click.UsageError(
             "Provide --catalog or --catalog-name for the table the policies act on."
         )
+    if not dry_run and not yes:
+        raise click.UsageError(
+            "run-policies changes the table (it expires snapshots). Pass --dry-run "
+            "to see what would be done, or --yes to do it."
+        )
 
     url = urlsplit(polaris_url)
-    if url.scheme.lower() == "http" and (url.hostname or "") not in _LOOPBACK_HOSTS:
+    insecure = url.scheme.lower() != "https" and (url.hostname or "") not in _LOOPBACK_HOSTS
+    if insecure and allow_insecure_http:
         click.echo(
             "Warning: --polaris-url uses plain http; credentials are sent unencrypted.",
             err=True,
@@ -1840,19 +1888,34 @@ def run_policies(
         polaris_client = PolarisClient(
             polaris_url,
             polaris_catalog,
+            allow_insecure_http=allow_insecure_http,
             **client_kwargs,  # type: ignore[arg-type]
         )
     except ValueError as exc:
         # The client's messages never contain the token or secret.
         raise click.UsageError(str(exc)) from exc
 
+    unparseable: list[str] = []
     try:
-        policies = fetch_table_policies(polaris_client, target_namespace, target_table)
+        policies = fetch_table_policies(
+            polaris_client, target_namespace, target_table, unparseable=unparseable
+        )
     except PolarisError as exc:
         click.echo(f"Polaris error: {exc}", err=True)
         sys.exit(1)
 
+    # A policy that cannot be read is a failure, not "nothing to do".
+    for reason in unparseable:
+        click.echo(f"  [x] unreadable policy: {reason}", err=True)
+
     if not policies:
+        if unparseable:
+            click.echo(
+                f"{len(unparseable)} policy/policies for {target_namespace}.{target_table} "
+                "could not be read; nothing was dispatched.",
+                err=True,
+            )
+            sys.exit(2)
         click.echo(f"No applicable policies for {target_namespace}.{target_table}; nothing to do.")
         return
 
@@ -1871,7 +1934,7 @@ def run_policies(
     )
     results = dispatch_policies(table, policies, dry_run=dry_run)
 
-    failures = 0
+    failures = len(unparseable)
     for r in results:
         if r.success:
             click.echo(f"  [ok] {r.policy_name} ({r.policy_type}) -> {r.op}")
