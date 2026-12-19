@@ -8,7 +8,7 @@ This page describes direction, not commitments. There are no dates; items
 move when they are ready or when users ask for them. To argue for an item,
 or for something missing, open an issue or start a Discussion (Ideas).
 
-## Now (0.3.x): feedback from early users
+## Now (0.4.x): feedback from early users
 
 - Fix what early users and reviewers report, starting with anything that
   can lose data or produce a wrong migration.
@@ -19,7 +19,7 @@ or for something missing, open an issue or start a Discussion (Ideas).
 - Run the experimental Apache Polaris snapshot-expiry executor against a
   live Polaris server.
 
-## Next (0.4): a deeper migration core
+## Next (0.5): adopting existing tables, more catalogs
 
 - Autogenerate diffs for nested types and for required / doc changes.
 - Adopt an existing table: generate a baseline migration from a live table,
@@ -30,7 +30,7 @@ or for something missing, open an issue or start a Discussion (Ideas).
 - Data mover: a reader that bounds memory per source file, and a versioned
   checkpoint format.
 
-## Later (0.5+): demand-driven
+## Later (0.6+): demand-driven
 
 - Delegate orphan-file removal, snapshot expiry and compaction to
   PyIceberg's own maintenance APIs as they land (PyIceberg 0.13 and later).

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-19
+
+A release for the migration core. Runs for one namespace now exclude
+each other, the history keeps every attempt with a checksum of the
+migration file, `check` gives pipelines a gate, destructive migrations
+need an explicit flag, and autogenerate covers partitioning, sort order
+and table properties.
+
 The migration history changes shape in this release: it keeps one row
 per attempt, and a run claims a version in it before running it. An
 existing history table is upgraded in place by the first command that
@@ -806,7 +814,8 @@ Maintenance:
 - On Windows, write a local warehouse in `.pyiceberg.yaml` as
   `file://C:/path`; PyArrow rejects the `file:///C:/path` form.
 
-[Unreleased]: https://github.com/namitkewat/iceberg-ops/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/namitkewat/iceberg-ops/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/namitkewat/iceberg-ops/releases/tag/v0.4.0
 [0.3.0]: https://github.com/namitkewat/iceberg-ops/releases/tag/v0.3.0
 [0.2.0]: https://github.com/namitkewat/iceberg-ops/releases/tag/v0.2.0
 [0.1.0]: https://github.com/namitkewat/iceberg-ops/releases/tag/v0.1.0
