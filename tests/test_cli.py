@@ -1481,6 +1481,48 @@ class TestCleanErrors:
             assert result.exit_code == 0, (args, result.output)
             result.output.encode("ascii")
 
+    @pytest.mark.parametrize(
+        "command", ["status", "migrate", "rollback", "stamp", "migrate-data", "run-policies"]
+    )
+    def test_subcommand_help_does_not_describe_an_error(
+        self, monkeypatch: pytest.MonkeyPatch, command: str
+    ) -> None:
+        """``<command> --help`` exits through Click without the error mapper.
+
+        The mapper imports PyIceberg and PyArrow, so reaching it would make
+        every ``--help`` pay for (and depend on) the heavy imports.
+        """
+        import iceberg_ops.cli as cli_module
+
+        def _must_not_run(exc: Exception) -> str | None:
+            raise AssertionError(f"error mapper called for {type(exc).__name__}")
+
+        monkeypatch.setattr(cli_module, "_describe_runtime_error", _must_not_run)
+        result = CliRunner().invoke(main, [command, "--help"])
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        assert result.exit_code == 0, result.output
+        assert "Usage:" in result.output
+
+    def test_abort_is_left_to_click(self, cli_cwd: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """``click.Abort`` (Ctrl-C at a prompt) is not treated as a failure to describe."""
+        import click
+
+        import iceberg_ops.cli as cli_module
+        from iceberg_ops.runner import MigrationRunner
+
+        def _abort(self: MigrationRunner) -> None:
+            raise click.Abort()
+
+        def _must_not_run(exc: Exception) -> str | None:
+            raise AssertionError(f"error mapper called for {type(exc).__name__}")
+
+        (cli_cwd / "migrations").mkdir()
+        monkeypatch.setattr(MigrationRunner, "status", _abort)
+        monkeypatch.setattr(cli_module, "_describe_runtime_error", _must_not_run)
+        result = CliRunner().invoke(main, [*_SQLITE_ARGS, "status"])
+        assert result.exit_code == 1
+        assert "Aborted!" in result.output + result.stderr
+
 
 # ===========================================================================
 # migrate-data validation and error handling

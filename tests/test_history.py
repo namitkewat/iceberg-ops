@@ -14,7 +14,10 @@ from pyiceberg.exceptions import CommitFailedException, NoSuchTableError
 from iceberg_ops.core.utils import create_arrow_table
 from iceberg_ops.history import (
     DEFAULT_META_NAMESPACE,
+    HISTORY_FORMAT,
+    HISTORY_FORMAT_PROPERTY,
     ConcurrentMigrationError,
+    HistoryFormatError,
     MigrationHistory,
 )
 
@@ -111,6 +114,88 @@ class TestBootstrap:
         h.record_applied("0001", "sales", "x")
         assert h.get_applied_versions("sales") == {"0001"}
         assert h.get_applied_versions("other") == {"0001"}
+
+
+def _unmark(catalog) -> None:
+    """Remove the layout property, leaving the table as release 0.1.0 wrote it."""
+    with catalog.load_table(HISTORY_ID).transaction() as tx:
+        tx.remove_properties(HISTORY_FORMAT_PROPERTY)
+
+
+def _set_format(catalog, value: str) -> None:
+    with catalog.load_table(HISTORY_ID).transaction() as tx:
+        tx.set_properties({HISTORY_FORMAT_PROPERTY: value})
+
+
+class TestLayoutVersion:
+    """The ``iceberg-ops.history-format`` table property."""
+
+    def test_new_table_is_marked(self, memory_catalog) -> None:
+        MigrationHistory(memory_catalog).record_applied("0001", "a", "x")
+        props = memory_catalog.load_table(HISTORY_ID).properties
+        assert props[HISTORY_FORMAT_PROPERTY] == str(HISTORY_FORMAT) == "1"
+
+    def test_unmarked_table_is_read_as_layout_1(self, memory_catalog) -> None:
+        MigrationHistory(memory_catalog).record_applied("0001", "a", "x")
+        _unmark(memory_catalog)
+        h = MigrationHistory(memory_catalog)
+        assert h.get_applied_versions("a") == {"0001"}
+        # Reading never writes: the table stays unmarked.
+        assert HISTORY_FORMAT_PROPERTY not in memory_catalog.load_table(HISTORY_ID).properties
+
+    def test_unmarked_table_is_marked_by_the_next_write(self, memory_catalog) -> None:
+        MigrationHistory(memory_catalog).record_applied("0001", "a", "x")
+        _unmark(memory_catalog)
+        h = MigrationHistory(memory_catalog)
+        h.record_applied("0002", "a", "y")
+        props = memory_catalog.load_table(HISTORY_ID).properties
+        assert props[HISTORY_FORMAT_PROPERTY] == "1"
+        assert h.get_applied_versions("a") == {"0001", "0002"}
+        # The handle still works for further writes after the stamp.
+        h.record_rolled_back("0002", "a", "y")
+        assert h.get_applied_versions("a") == {"0001"}
+
+    @pytest.mark.parametrize("value", ["2", "17", "two"])
+    def test_newer_or_unreadable_layout_is_refused(self, memory_catalog, value: str) -> None:
+        MigrationHistory(memory_catalog).record_applied("0001", "a", "x")
+        _set_format(memory_catalog, value)
+        h = MigrationHistory(memory_catalog)
+        with pytest.raises(HistoryFormatError, match="Upgrade iceberg-ops"):
+            h.get_applied_versions("a")
+        with pytest.raises(HistoryFormatError, match=HISTORY_FORMAT_PROPERTY):
+            h.record_applied("0002", "a", "y")
+        # Nothing was written by the refused calls.
+        _set_format(memory_catalog, "1")
+        assert MigrationHistory(memory_catalog).get_applied_versions("a") == {"0001"}
+
+    def test_layout_raised_while_a_handle_is_open_is_noticed(self, memory_catalog) -> None:
+        h = MigrationHistory(memory_catalog)
+        h.record_applied("0001", "a", "x")
+        _set_format(memory_catalog, "2")
+        with pytest.raises(HistoryFormatError):
+            h.get_all("a")
+
+    def test_failed_stamp_does_not_fail_the_write(
+        self, memory_catalog, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The status row is committed first; the marker is best-effort."""
+        MigrationHistory(memory_catalog).record_applied("0001", "a", "x")
+        _unmark(memory_catalog)
+        h = MigrationHistory(memory_catalog)
+
+        def _refuse(self, *args, **kwargs):
+            raise CommitFailedException("property commit refused")
+
+        monkeypatch.setattr("pyiceberg.table.Transaction.set_properties", _refuse)
+        with caplog.at_level("WARNING", logger="iceberg_ops.history"):
+            h.record_applied("0002", "a", "y")
+        assert "Could not record the layout version" in caplog.text
+        monkeypatch.undo()
+        assert h.get_applied_versions("a") == {"0001", "0002"}
+        assert HISTORY_FORMAT_PROPERTY not in memory_catalog.load_table(HISTORY_ID).properties
+        # The next write stamps it.
+        h.record_applied("0003", "a", "z")
+        assert memory_catalog.load_table(HISTORY_ID).properties[HISTORY_FORMAT_PROPERTY] == "1"
 
 
 class TestRecordAndQuery:

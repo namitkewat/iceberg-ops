@@ -8,7 +8,7 @@ from pyiceberg import types as ice_types
 from pyiceberg.exceptions import NoSuchTableError
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema as IcebergSchema
-from pyiceberg.table.sorting import SortDirection
+from pyiceberg.table.sorting import SortDirection, SortField, SortOrder
 from pyiceberg.transforms import DayTransform, IdentityTransform
 
 from iceberg_ops.core.schema import SchemaEvolutionHelper
@@ -113,6 +113,46 @@ class TestAddColumn:
             ctx.add_column("t", "dup", ice_types.StringType())
 
 
+class TestFormatVersionGuard:
+    """Types added in format version 3 are refused on a version 2 table."""
+
+    _NANO_STRUCT = ice_types.StructType(
+        ice_types.NestedField(1, "at", ice_types.TimestampNanoType(), required=False)
+    )
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pa.timestamp("ns"),
+            pa.timestamp("ns", tz="UTC"),
+            ice_types.TimestampNanoType(),
+            _NANO_STRUCT,
+        ],
+        ids=["arrow-ns", "arrow-ns-utc", "iceberg-ns", "struct-with-ns"],
+    )
+    @pytest.mark.parametrize("method", ["add_column", "enforce_column"])
+    def test_v3_type_refused_on_v2_table(
+        self, memory_catalog, make_table, method: str, field_type
+    ) -> None:
+        tbl = make_table(memory_catalog, "ns.t", pa.schema([pa.field("id", pa.int64())]))
+        assert tbl.format_version == 2
+        before = tbl.metadata_location
+        with pytest.raises(
+            ValueError, match="needs table format version 3; the table is version 2"
+        ):
+            getattr(_ctx(memory_catalog), method)("t", "ts", field_type)
+        assert memory_catalog.load_table("ns.t").metadata_location == before
+
+    @pytest.mark.parametrize("method", ["add_column", "enforce_column"])
+    def test_microsecond_timestamp_still_accepted(
+        self, memory_catalog, make_table, method: str
+    ) -> None:
+        make_table(memory_catalog, "ns.t", pa.schema([pa.field("id", pa.int64())]))
+        getattr(_ctx(memory_catalog), method)("t", "ts", pa.timestamp("us", tz="UTC"))
+        field = memory_catalog.load_table("ns.t").schema().find_field("ts")
+        assert field.field_type == ice_types.TimestamptzType()
+
+
 class TestEnforceColumn:
     def test_idempotent_add(self, memory_catalog, make_table) -> None:
         make_table(memory_catalog, "ns.t", pa.schema([pa.field("id", pa.int64())]))
@@ -191,6 +231,32 @@ class TestEnforceRename:
         assert "new" in names
         assert "old" not in names
 
+    def _both(self, memory_catalog, make_table) -> None:
+        make_table(
+            memory_catalog,
+            "ns.t",
+            pa.schema(
+                [
+                    pa.field("id", pa.int64()),
+                    pa.field("old", pa.large_string()),
+                    pa.field("new", pa.large_string()),
+                ]
+            ),
+        )
+
+    def test_collision_is_refused_by_default(self, memory_catalog, make_table) -> None:
+        self._both(memory_catalog, make_table)
+        with pytest.raises(ValueError, match="already has a column 'new'"):
+            _ctx(memory_catalog).enforce_rename("t", "old", "new")
+        names = [f.name for f in memory_catalog.load_table("ns.t").schema().fields]
+        assert names == ["id", "old", "new"]
+
+    def test_collision_archives_with_opt_in(self, memory_catalog, make_table) -> None:
+        self._both(memory_catalog, make_table)
+        _ctx(memory_catalog).enforce_rename("t", "old", "new", legacy_archival=True)
+        names = {f.name for f in memory_catalog.load_table("ns.t").schema().fields}
+        assert names == {"id", "new", "new__legacy_1"}
+
 
 class TestDeleteColumn:
     def test_drops_column(self, memory_catalog, make_table) -> None:
@@ -205,6 +271,48 @@ class TestDeleteColumn:
         tbl.refresh()
         names = {f.name for f in tbl.schema().fields}
         assert "v" not in names
+
+
+class TestDeleteColumnIfExists:
+    def test_drops_existing_column(self, memory_catalog, make_table) -> None:
+        make_table(
+            memory_catalog,
+            "ns.t",
+            pa.schema([pa.field("id", pa.int64()), pa.field("v", pa.int32())]),
+        )
+        _ctx(memory_catalog).delete_column_if_exists("t", "v")
+        tbl = memory_catalog.load_table("ns.t")
+        assert [f.name for f in tbl.schema().fields] == ["id"]
+
+    def test_missing_column_is_a_no_op(self, memory_catalog, make_table) -> None:
+        tbl = make_table(memory_catalog, "ns.t", pa.schema([pa.field("id", pa.int64())]))
+        schema_id = tbl.schema().schema_id
+        ctx = _ctx(memory_catalog)
+        ctx.delete_column_if_exists("t", "gone")
+        ctx.delete_column_if_exists("t", "gone")
+        tbl.refresh()
+        assert [f.name for f in tbl.schema().fields] == ["id"]
+        # No schema change was committed.
+        assert tbl.schema().schema_id == schema_id
+
+    def test_nested_field(self, memory_catalog, make_table) -> None:
+        addr = pa.struct([pa.field("city", pa.string()), pa.field("zip", pa.string())])
+        make_table(
+            memory_catalog,
+            "ns.t",
+            pa.schema([pa.field("id", pa.int64()), pa.field("addr", addr)]),
+        )
+        ctx = _ctx(memory_catalog)
+        ctx.delete_column_if_exists("t", "addr.zip")
+        ctx.delete_column_if_exists("t", "addr.zip")
+        tbl = memory_catalog.load_table("ns.t")
+        struct = tbl.schema().find_field("addr").field_type
+        assert [f.name for f in struct.fields] == ["city"]
+
+    def test_missing_table_raises(self, memory_catalog) -> None:
+        memory_catalog.create_namespace("ns")
+        with pytest.raises(NoSuchTableError):
+            _ctx(memory_catalog).delete_column_if_exists("absent", "v")
 
 
 # ===========================================================================
@@ -263,6 +371,49 @@ class TestReplaceSortOrder:
         tbl = memory_catalog.load_table("ns.t")
         tbl.refresh()
         assert len(tbl.sort_order().fields) == 1
+
+
+class TestClearSortOrder:
+    """``replace_sort_order`` with no fields clears the order on any table."""
+
+    @staticmethod
+    def _sorted_table(catalog):
+        """A table whose only sort order is the one it was created with."""
+        schema = IcebergSchema(
+            ice_types.NestedField(1, "id", ice_types.LongType(), required=False),
+            ice_types.NestedField(2, "v", ice_types.StringType(), required=False),
+        )
+        order = SortOrder(SortField(source_id=1, transform=IdentityTransform()))
+        catalog.create_namespace_if_not_exists("ns")
+        return catalog.create_table("ns.t", schema=schema, sort_order=order)
+
+    @pytest.mark.parametrize("fields", [None, []])
+    def test_clears_order_of_a_table_created_sorted(self, memory_catalog, fields) -> None:
+        tbl = self._sorted_table(memory_catalog)
+        assert not tbl.sort_order().is_unsorted
+        _ctx(memory_catalog).replace_sort_order("t", sort_fields=fields)
+        tbl = memory_catalog.load_table("ns.t")
+        assert tbl.sort_order().is_unsorted
+        # The earlier order is kept in the table's history of sort orders.
+        assert len(tbl.metadata.sort_orders) == 2
+
+    def test_set_clear_set_again(self, memory_catalog, make_table) -> None:
+        make_table(memory_catalog, "ns.t", pa.schema([pa.field("id", pa.int64())]))
+        ctx = _ctx(memory_catalog)
+        ctx.replace_sort_order("t", sort_fields=[("id", "desc")])
+        ctx.replace_sort_order("t", sort_fields=[])
+        assert memory_catalog.load_table("ns.t").sort_order().is_unsorted
+        ctx.replace_sort_order("t", sort_fields=[("id", "desc")])
+        order = memory_catalog.load_table("ns.t").sort_order()
+        assert [f.direction for f in order.fields] == [SortDirection.DESC]
+
+    def test_clearing_an_unsorted_table_commits_nothing(self, memory_catalog, make_table) -> None:
+        tbl = make_table(memory_catalog, "ns.t", pa.schema([pa.field("id", pa.int64())]))
+        before = tbl.metadata_location
+        ctx = _ctx(memory_catalog)
+        ctx.replace_sort_order("t", sort_fields=[])
+        ctx.replace_sort_order("t")
+        assert memory_catalog.load_table("ns.t").metadata_location == before
 
 
 class TestProperties:

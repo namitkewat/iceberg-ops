@@ -15,7 +15,10 @@ The four helpers
   per-partition compaction. Reads each qualifying partition via
   ``Table.scan().to_arrow_batch_reader``, writes pre-staged Parquet
   files of roughly ``target_size_mb``, then commits one PyIceberg
-  transaction (overwrite per touched partition + ``add_files``).
+  transaction (overwrite per touched partition + ``add_files``). The
+  rewritten files keep their Iceberg field IDs. As a side effect,
+  PyIceberg's ``add_files`` sets the table property
+  ``schema.name-mapping.default`` if it is not set yet.
   Identity-transformed partitions (and unpartitioned tables) only;
   other partitions are skipped with a warning. Peak memory is **not**
   bounded by ``target_size_mb``: PyIceberg's batch reader decodes

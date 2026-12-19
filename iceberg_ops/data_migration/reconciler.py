@@ -108,9 +108,8 @@ class ReconciliationPlan:
         responsible for adding these to the destination table before
         invoking :meth:`SchemaReconciler.project_batch`.
     warnings : list of str
-        Non-fatal issues surfaced during planning - e.g. doc-only
-        differences, columns covered only by null-fill, type
-        coercions that widen lossily.
+        Non-fatal issues surfaced during planning - e.g. columns
+        covered only by null-fill, or casts that may lose precision.
     dest_arrow_schema : pyarrow.Schema
         The full destination Arrow schema (after auto-adds). Useful
         for asserting that the projected batches match what the
@@ -486,8 +485,7 @@ class SchemaReconciler:
                     "precision."
                 )
 
-        # Avoid a guaranteed-cache-busting log on every plan build -
-        # debug level keeps the line out of the default INFO stream.
+        # A plan is built on every run, so this stays at debug level.
         logger.debug(
             "SchemaReconciler.compute_plan: %d projection(s), %d auto-add(s), %d warning(s).",
             len(plan.projections),

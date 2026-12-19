@@ -208,7 +208,7 @@ class MigrationContext:
             )
 
         fqn = self.qualified(identifier)
-        ns = fqn.rsplit(".", 1)[0] if "." in fqn else "default"
+        ns = fqn.rsplit(".", 1)[0]  # qualified() always returns a dotted name
 
         try:
             tbl = self.catalog.load_table(fqn)
@@ -321,14 +321,19 @@ class MigrationContext:
             If the table does not exist.
         ValueError
             If the column already exists, the parent struct of a dotted
-            *name* does not exist, or a PyArrow *field_type* has no
-            Iceberg primitive equivalent.
+            *name* does not exist, a PyArrow *field_type* has no
+            Iceberg primitive equivalent, or *field_type* needs a newer
+            format version than the table has (a nanosecond timestamp
+            on a version 2 table, for example).
         """
+        from iceberg_ops.core.schema import check_type_fits_format_version
+
         if isinstance(field_type, pa.DataType):
             from iceberg_ops.core.types import arrow_type_to_iceberg
 
             field_type = arrow_type_to_iceberg(field_type)
         table = self.load_table(identifier)
+        check_type_fits_format_version(table, name, field_type)
         path: str | tuple[str, ...] = tuple(name.split(".")) if "." in name else name
         with table.update_schema() as upd:
             upd.add_column(path, field_type, doc=doc)
@@ -408,6 +413,7 @@ class MigrationContext:
         *,
         doc: str | None = None,
         contract: SchemaContract | None = None,
+        legacy_archival: bool = False,
     ) -> None:
         """
         Idempotent rename (delegates to
@@ -416,10 +422,12 @@ class MigrationContext:
         Behaviour depends on which of *old_name* / *new_name* exists in
         the current schema; see the helper docstring for the matrix.
         Supports dotted paths for nested struct fields. When both exist,
-        the blocking *new_name* is archived to ``<new_name>__legacy_N``
-        (made optional, ``[ARCHIVED]`` doc) unless the partition spec,
-        sort order or identifier fields reference it, in which case
-        ``ValueError`` is raised and the table is left untouched.
+        the table already has a live column called *new_name*: the
+        rename raises ``ValueError`` and leaves the table untouched.
+        With ``legacy_archival=True`` the blocking *new_name* is
+        archived to ``<new_name>__legacy_N`` (made optional,
+        ``[ARCHIVED]`` doc) first, unless the partition spec, sort order
+        or identifier fields reference it, which also raises.
 
         Parameters
         ----------
@@ -435,6 +443,9 @@ class MigrationContext:
         contract : SchemaContract, optional
             If provided, enforced once after the operation completes
             (also when the rename is a no-op).
+        legacy_archival : bool, optional
+            Opt-in to archiving an existing *new_name* column when both
+            names exist. Default ``False``.
 
         Raises
         ------
@@ -442,9 +453,10 @@ class MigrationContext:
             If the table does not exist.
         ValueError
             If the names do not share a parent struct, the parent
-            struct does not exist, or a colliding *new_name* is
-            referenced by the partition spec, sort order or identifier
-            fields.
+            struct does not exist, both columns exist and
+            ``legacy_archival`` is ``False``, or a colliding *new_name*
+            is referenced by the partition spec, sort order or
+            identifier fields.
         SchemaContractViolation
             If *contract* is given and the table does not conform.
         """
@@ -453,6 +465,7 @@ class MigrationContext:
             new_name,
             doc=doc,
             contract=contract,
+            legacy_archival=legacy_archival,
         )
 
     def delete_column(
@@ -481,6 +494,49 @@ class MigrationContext:
             If the column does not exist.
         """
         table = self.load_table(identifier)
+        with table.update_schema() as upd:
+            upd.delete_column(column_name)
+        logger.info(
+            "Deleted column '%s' from '%s'.",
+            column_name,
+            self.qualified(identifier),
+        )
+
+    def delete_column_if_exists(
+        self,
+        identifier: str,
+        column_name: str,
+    ) -> None:
+        """
+        Delete a column, silently succeeding if the table does not have it.
+
+        The idempotent form of :meth:`delete_column`: a migration that
+        is run again after a partial failure does not fail on a column
+        an earlier run already removed. Generated migrations use it.
+
+        Parameters
+        ----------
+        identifier : str
+            Table name — relative or qualified.
+        column_name : str
+            Name of the column to delete. Dotted paths target nested
+            struct fields.
+
+        Raises
+        ------
+        NoSuchTableError
+            If the table does not exist.
+        """
+        table = self.load_table(identifier)
+        try:
+            table.schema().find_field(column_name)
+        except ValueError:
+            logger.debug(
+                "Column '%s' not found in '%s'; skip delete.",
+                column_name,
+                self.qualified(identifier),
+            )
+            return
         with table.update_schema() as upd:
             upd.delete_column(column_name)
         logger.info(
@@ -579,8 +635,10 @@ class MigrationContext:
         table = self.load_table(identifier)
 
         if not sort_fields:
-            update = table.update_sort_order()
-            update.commit()
+            if table.sort_order().is_unsorted:
+                logger.debug("'%s' is already unsorted.", self.qualified(identifier))
+                return
+            self._clear_sort_order(table)
             logger.info("Cleared sort order for '%s'.", self.qualified(identifier))
             return
 
@@ -600,6 +658,44 @@ class MigrationContext:
                 update.desc(col_name, IdentityTransform(), null_order)
         update.commit()
         logger.info("Replaced sort order for '%s'.", self.qualified(identifier))
+
+    @staticmethod
+    def _clear_sort_order(table: Table) -> None:
+        """
+        Make the unsorted order the table's default sort order.
+
+        PyIceberg's ``update_sort_order().commit()`` with no fields fails
+        on a table that never had the unsorted order (one created with a
+        sort order): it adds the unsorted order (id 0) and then selects
+        "the last added order" by highest id, which is the old one. The
+        two metadata updates are sent explicitly here instead, guarded by
+        the same requirement PyIceberg uses, so a concurrent change of
+        the default sort order still fails the commit.
+        """
+        from pyiceberg.table.sorting import UNSORTED_SORT_ORDER
+        from pyiceberg.table.update import (
+            AddSortOrderUpdate,
+            AssertDefaultSortOrderId,
+            SetDefaultSortOrderUpdate,
+            TableUpdate,
+        )
+
+        metadata = table.metadata
+        unsorted_id = UNSORTED_SORT_ORDER.order_id
+        # The models accept their Python field names at runtime; mypy only
+        # sees the dashed aliases of the pydantic-synthesised signatures.
+        updates: list[TableUpdate] = []
+        if metadata.sort_order_by_id(unsorted_id) is None:
+            updates.append(
+                AddSortOrderUpdate(sort_order=UNSORTED_SORT_ORDER)  # type: ignore[call-arg]
+            )
+        updates.append(
+            SetDefaultSortOrderUpdate(sort_order_id=unsorted_id)  # type: ignore[call-arg]
+        )
+        requirement = AssertDefaultSortOrderId(
+            default_sort_order_id=metadata.default_sort_order_id  # type: ignore[call-arg]
+        )
+        table.catalog.commit_table(table, (requirement,), tuple(updates))
 
     # ------------------------------------------------------------------
     # Table properties management

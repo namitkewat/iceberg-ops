@@ -413,6 +413,34 @@ class TestReset:
         assert db.exists()
         assert wh.exists()
 
+    def test_reset_for_a_remote_backend_warns_and_deletes_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """``reset=True`` must not look like it wiped a remote catalog."""
+        built: list[dict[str, Any]] = []
+
+        def _fake_rest(**props: Any) -> str:
+            built.append(props)
+            return "catalog"
+
+        def _must_not_reset(db_path: str, warehouse_dir: str) -> None:
+            raise AssertionError("_reset called for a remote backend")
+
+        monkeypatch.setattr(CatalogFactory, "_build_rest", staticmethod(_fake_rest))
+        monkeypatch.setattr(CatalogFactory, "_reset", staticmethod(_must_not_reset))
+        with caplog.at_level("WARNING", logger="iceberg_ops.core.catalog"):
+            assert CatalogFactory.build("rest", reset=True, uri="http://localhost:1") == "catalog"
+        assert len(built) == 1
+        assert "supported for the sqlite backend only" in caplog.text
+        assert "Nothing was deleted" in caplog.text
+
+    def test_reset_for_the_memory_backend_stays_quiet(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level("WARNING", logger="iceberg_ops.core.catalog"):
+            CatalogFactory.build("memory", reset=True, warehouse_dir=str(tmp_path / "wh"))
+        assert caplog.text == ""
+
 
 # ---------------------------------------------------------------------------
 # Unknown kinds / lazy imports

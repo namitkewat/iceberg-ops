@@ -17,7 +17,7 @@ Every iceberg-ops API that takes a catalog accepts any PyIceberg
 are not required to use it::
 
     from pyiceberg.catalog.glue import GlueCatalog
-    my_catalog = GlueCatalog("prod", region_name="us-east-1")
+    my_catalog = GlueCatalog("prod", **{"glue.region": "us-east-1"})
 
     from iceberg_ops.runner import MigrationRunner
     runner = MigrationRunner(my_catalog, namespace="sales")
@@ -197,7 +197,8 @@ class CatalogFactory:
             Delete the existing catalog DB and warehouse directory
             before creating a fresh one. Only applies to the
             ``"sqlite"`` backend (file-backed); ignored for ``"memory"``
-            and the remote backends. Refuses to delete a filesystem
+            and, with a logged warning, for the remote backends: nothing
+            in a remote catalog is ever deleted. Refuses to delete a filesystem
             root, the home directory, the working directory or one of
             its parents, and a ``db_path`` that is not an SQLite file.
             **Destructive** — use only in dev / test.
@@ -282,8 +283,14 @@ class CatalogFactory:
                 CatalogFactory._reset(db, wh)
             return CatalogFactory._build_sqlite(db, wh, **kwargs)
 
-        if reset:
-            logger.debug("reset=True ignored for %r backend (no persistent state).", kind)
+        if reset and key == "memory":
+            logger.debug("reset=True ignored for the in-memory backend (nothing persists).")
+        elif reset:
+            logger.warning(
+                "reset=True is supported for the sqlite backend only; ignored for %r. "
+                "Nothing was deleted.",
+                kind,
+            )
 
         if key == "memory":
             if warehouse_dir is not None:

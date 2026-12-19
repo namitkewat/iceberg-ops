@@ -12,7 +12,12 @@ the prior state is known.
 * From Python, the target can also be a ``pyiceberg.schema.Schema``,
   and ``spec_diff_to_ops`` / ``sort_order_diff_to_ops`` /
   ``properties_diff_to_ops`` diff the partition spec, sort order and
-  table properties.
+  table properties. A ``pyiceberg.schema.Schema`` target identifies
+  columns by field ID, so build it from the table's own schema. A
+  rename its IDs imply is held to the rules for rename hints: a rename
+  onto a name the table already has, or one whose old name is still in
+  the target, raises ``ValueError`` (mismatched IDs would otherwise
+  move one column's data under another column's name).
 
 Generated files always carry a "Review every line before running"
 warning: autogenerate is a *starting point*, not a finished
@@ -84,12 +89,12 @@ What each op renders to:
    * - ``add_column``
      - ``ctx.enforce_column(...)`` with the new type (and the target
        doc, if any)
-     - ``ctx.delete_column(...)``
+     - ``ctx.delete_column_if_exists(...)``
    * - ``rename_column``
      - ``ctx.enforce_rename(old, new)``
      - ``ctx.enforce_rename(new, old)``
    * - ``delete_column``
-     - ``ctx.delete_column(...)``
+     - ``ctx.delete_column_if_exists(...)``
      - raises (re-adding gives a new, empty column)
    * - ``type_change``
      - ``ctx.enforce_column(...)`` with the wider type, for a
@@ -249,10 +254,20 @@ Limitations
   that step by hand. With a ``pa.Schema`` target, nested columns that
   already exist are not compared (a warning is logged, and the CLI
   prints one naming them) and a new nested column is rejected with
-  ``ValueError``.
-* A generated ``upgrade()`` is idempotent and adopts columns that
-  already exist, but ``downgrade()`` still removes every column the
-  migration lists, even in a namespace whose table already had it.
+  ``ValueError``. A nested column in a ``SchemaContract`` target is
+  compared by structure (names, types and nullability; field IDs and
+  nested docs are ignored), as ``SchemaContract.validate`` does: an
+  equivalent type is unchanged, a different one blocks the
+  ``upgrade()``.
+* A ``pa.Schema`` target keeps nanosecond precision:
+  ``pa.timestamp("ns")`` means ``timestamp_ns``, which needs a
+  format-version-3 table, and adding one to a version 2 table is
+  refused.
+* The column steps of a generated ``upgrade()`` are idempotent: they
+  adopt columns that already exist and skip columns that are already
+  gone, so ``upgrade()`` can run again after a partial failure.
+  ``downgrade()`` still removes every column the migration adds, even
+  in a namespace whose table already had it.
   Review ``downgrade()`` before rolling back a namespace whose table
   differed from the one that was diffed.
 * Dropping a column that the partition spec, sort order or identifier

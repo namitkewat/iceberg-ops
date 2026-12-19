@@ -582,12 +582,54 @@ class TestEnforceRename:
             ),
         )
         helper = SchemaEvolutionHelper(tbl)
-        helper.enforce_rename("old_name", "new_name")
+        helper.enforce_rename("old_name", "new_name", legacy_archival=True)
         tbl.refresh()
         names = {f.name for f in tbl.schema().fields}
         assert "new_name" in names
         assert "old_name" not in names
         assert "new_name__legacy_1" in names
+
+    def test_collision_is_refused_without_opt_in(self, memory_catalog, make_table) -> None:
+        """A live column called *new_name* is never moved out of the way unasked."""
+        tbl = make_table(
+            memory_catalog,
+            "ns.t",
+            pa.schema(
+                [
+                    pa.field("id", pa.int64()),
+                    pa.field("old_name", pa.large_string()),
+                    pa.field("new_name", pa.large_string()),
+                ]
+            ),
+        )
+        tbl.append(pa.table({"id": [1], "old_name": ["old"], "new_name": ["live"]}))
+        tbl.refresh()
+        before = tbl.metadata_location
+        with pytest.raises(ValueError, match="already has a column 'new_name'") as excinfo:
+            SchemaEvolutionHelper(tbl).enforce_rename("old_name", "new_name")
+        assert "legacy_archival=True" in str(excinfo.value)
+        assert "'new_name__legacy_1'" in str(excinfo.value)
+        tbl = memory_catalog.load_table("ns.t")
+        assert tbl.metadata_location == before
+        assert tbl.scan().to_arrow().to_pylist() == [
+            {"id": 1, "old_name": "old", "new_name": "live"}
+        ]
+
+    def test_empty_doc_clears_the_doc(self, memory_catalog, make_table) -> None:
+        """``doc=""`` is applied, as in ``enforce_column``; ``None`` leaves the doc alone."""
+        tbl = make_table(
+            memory_catalog,
+            "ns.t",
+            pa.schema([pa.field("id", pa.int64()), pa.field("old_name", pa.large_string())]),
+        )
+        helper = SchemaEvolutionHelper(tbl)
+        helper.enforce_rename("old_name", "new_name", doc="first")
+        assert memory_catalog.load_table("ns.t").schema().find_field("new_name").doc == "first"
+        # Already renamed: None keeps the doc, an empty string clears it.
+        helper.enforce_rename("old_name", "new_name")
+        assert memory_catalog.load_table("ns.t").schema().find_field("new_name").doc == "first"
+        helper.enforce_rename("old_name", "new_name", doc="")
+        assert not memory_catalog.load_table("ns.t").schema().find_field("new_name").doc
 
     def test_neither_exists_is_noop(
         self,
@@ -974,7 +1016,7 @@ class TestEnforceRenameGuards:
 
         monkeypatch.setattr(UpdateSchema, "rename_column", fail_old_to_new)
         with pytest.raises(OSError, match="unreachable"):
-            SchemaEvolutionHelper(tbl).enforce_rename("old", "new")
+            SchemaEvolutionHelper(tbl).enforce_rename("old", "new", legacy_archival=True)
         monkeypatch.undo()
         assert _names(tbl) == ["id", "old", "new"]
         assert tbl.schema().find_field("new").doc is None
@@ -985,7 +1027,7 @@ class TestEnforceRenameGuards:
             "ns.t",
             pa.schema([pa.field("old", pa.string()), pa.field("new", pa.string())]),
         )
-        SchemaEvolutionHelper(tbl).enforce_rename("old", "new")
+        SchemaEvolutionHelper(tbl).enforce_rename("old", "new", legacy_archival=True)
         tbl.refresh()
         assert (tbl.schema().find_field("new__legacy_1").doc or "").startswith("[ARCHIVED]")
 
@@ -1006,26 +1048,51 @@ class TestEnforceRenameGuards:
         tbl = self._collision_table(memory_catalog, partition_spec=spec)
         schema_before = tbl.schema()
         with pytest.raises(ValueError, match="partition field 'new'"):
-            SchemaEvolutionHelper(tbl).enforce_rename("old", "new")
+            SchemaEvolutionHelper(tbl).enforce_rename("old", "new", legacy_archival=True)
         tbl.refresh()
         assert tbl.schema() == schema_before
+
+    def test_column_of_a_removed_v1_partition_field_can_be_archived(self, memory_catalog) -> None:
+        """A version 1 table keeps a removed partition field as a void field.
+
+        That field no longer uses its source column, so it must not block
+        archiving the column (and "update the partition spec" could never
+        clear it).
+        """
+        spec = PartitionSpec(
+            PartitionField(source_id=3, field_id=1000, transform=IdentityTransform(), name="p")
+        )
+        tbl = self._collision_table(
+            memory_catalog, partition_spec=spec, properties={"format-version": "1"}
+        )
+        assert tbl.format_version == 1
+        with tbl.update_spec() as update:
+            update.remove_field("p")
+        tbl = memory_catalog.load_table("ns.t")
+        assert [str(f.transform) for f in tbl.spec().fields] == ["void"]
+
+        SchemaEvolutionHelper(tbl).enforce_rename("old", "new", legacy_archival=True)
+
+        names = {f.name for f in memory_catalog.load_table("ns.t").schema().fields}
+        assert {"new", "new__legacy_1"} <= names
+        assert "old" not in names
 
     def test_collision_sort_order_source_is_not_archived(self, memory_catalog) -> None:
         order = SortOrder(SortField(source_id=3, transform=IdentityTransform()))
         tbl = self._collision_table(memory_catalog, sort_order=order)
         with pytest.raises(ValueError, match="sort order"):
-            SchemaEvolutionHelper(tbl).enforce_rename("old", "new")
+            SchemaEvolutionHelper(tbl).enforce_rename("old", "new", legacy_archival=True)
         assert _names(tbl) == ["id", "old", "new"]
 
     def test_collision_identifier_field_is_not_archived(self, memory_catalog) -> None:
         tbl = self._collision_table(memory_catalog, identifier_field_ids=[3])
         with pytest.raises(ValueError, match="identifier fields"):
-            SchemaEvolutionHelper(tbl).enforce_rename("old", "new")
+            SchemaEvolutionHelper(tbl).enforce_rename("old", "new", legacy_archival=True)
         assert _names(tbl) == ["id", "old", "new"]
 
     def test_collision_required_blocker_archived_as_optional(self, memory_catalog) -> None:
         tbl = self._collision_table(memory_catalog)
-        SchemaEvolutionHelper(tbl).enforce_rename("old", "new")
+        SchemaEvolutionHelper(tbl).enforce_rename("old", "new", legacy_archival=True)
         tbl.refresh()
         assert _names(tbl) == ["id", "new", "new__legacy_1"]
         legacy = tbl.schema().find_field("new__legacy_1")
@@ -1056,7 +1123,7 @@ class TestEnforceRenameGuards:
 
         monkeypatch.setattr(UpdateSchema, "rename_column", fail_old_to_new)
         with pytest.raises(OSError, match="unreachable"):
-            SchemaEvolutionHelper(tbl).enforce_rename("old", "new")
+            SchemaEvolutionHelper(tbl).enforce_rename("old", "new", legacy_archival=True)
         monkeypatch.undo()
         tbl.refresh()
         assert _names(tbl) == ["id", "old", "new"]
@@ -1069,3 +1136,66 @@ class TestHelperLogger:
     def test_logger_name_uses_dotted_identifier(self, memory_catalog, make_table) -> None:
         tbl = make_table(memory_catalog, "ns.t", pa.schema([pa.field("id", pa.int64())]))
         assert SchemaEvolutionHelper(tbl)._log.name == "iceberg_ops.core.schema.ns.t"
+
+
+class TestRenameLayoutWarning:
+    """The post-rename warning looks at field ids, so nested leaf names cannot confuse it."""
+
+    @staticmethod
+    def _table(
+        memory_catalog, *, partition_source: int | None = None, sort_source: int | None = None
+    ):
+        memory_catalog.create_namespace("ns")
+        schema = IcebergSchema(
+            ice_types.NestedField(1, "id", ice_types.LongType(), required=False),
+            ice_types.NestedField(2, "town", ice_types.StringType(), required=False),
+            ice_types.NestedField(
+                3,
+                "addr",
+                ice_types.StructType(
+                    ice_types.NestedField(4, "city", ice_types.StringType(), required=False),
+                    ice_types.NestedField(5, "c2", ice_types.StringType(), required=False),
+                ),
+                required=False,
+            ),
+        )
+        kwargs = {}
+        if partition_source is not None:
+            kwargs["partition_spec"] = PartitionSpec(
+                PartitionField(
+                    source_id=partition_source,
+                    field_id=1000,
+                    transform=IdentityTransform(),
+                    name="p",
+                )
+            )
+        if sort_source is not None:
+            kwargs["sort_order"] = SortOrder(
+                SortField(source_id=sort_source, transform=IdentityTransform())
+            )
+        return memory_catalog.create_table("ns.t", schema=schema, **kwargs)
+
+    def test_nested_partition_source_rename_warns(
+        self, memory_catalog, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        tbl = self._table(memory_catalog, partition_source=4)
+        with caplog.at_level("WARNING"):
+            SchemaEvolutionHelper(tbl).enforce_rename("addr.city", "addr.town")
+        assert "still referenced in the partition spec" in caplog.text
+
+    def test_nested_sort_source_rename_warns(
+        self, memory_catalog, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        tbl = self._table(memory_catalog, sort_source=4)
+        with caplog.at_level("WARNING"):
+            SchemaEvolutionHelper(tbl).enforce_rename("addr.city", "addr.town")
+        assert "still referenced in the sort order" in caplog.text
+
+    def test_unrelated_rename_to_a_nested_leaf_name_does_not_warn(
+        self, memory_catalog, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """'town' becomes top-level 'c2'; the spec uses the nested 'addr.c2'."""
+        tbl = self._table(memory_catalog, partition_source=5, sort_source=5)
+        with caplog.at_level("WARNING"):
+            SchemaEvolutionHelper(tbl).enforce_rename("town", "c2")
+        assert "still referenced" not in caplog.text

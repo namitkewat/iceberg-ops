@@ -207,8 +207,6 @@ def fetch_table_policies(
     return policies
 
 
-# Re-export so callers can ``from iceberg_ops.polaris.policies import Policy``
-# without also having to import PolarisError from .client.
 __all__ = [
     "Policy",
     "fetch_table_policies",

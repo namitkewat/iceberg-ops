@@ -32,6 +32,16 @@ Schema of ``migration_history``
     applied_at   string  - ISO-8601 UTC timestamp of last status change
     status       string  - "applied" | "rolled_back" | "failed"
     error        string  - error message excerpt when status="failed"
+
+Layout version
+--------------
+The table property ``iceberg-ops.history-format`` records the layout of
+the table (``1`` for the schema above). A release that changes the
+layout raises the number; a release that meets a higher number than it
+knows refuses to read or write the table (:class:`HistoryFormatError`)
+instead of misreading it. A table written by release 0.1.0 has no such
+property; it is layout 1, and the property is added on the next history
+write.
 """
 
 from __future__ import annotations
@@ -53,6 +63,13 @@ logger = logging.getLogger(__name__)
 DEFAULT_META_NAMESPACE = "_iceberg_ops"
 _HISTORY_TABLE = "migration_history"
 
+# Layout version of the history table, stored as a table property. A
+# release that changes the layout raises it, so this release can refuse a
+# table it cannot read correctly. A table without the property was
+# written by release 0.1.0 and has layout 1.
+HISTORY_FORMAT_PROPERTY = "iceberg-ops.history-format"
+HISTORY_FORMAT = 1
+
 # Keep exact (untruncated) column bounds for the key columns, so the
 # key-scoped overwrite in ``_upsert`` does not report a false conflict
 # between namespaces that share a long common prefix. Raise the commit
@@ -61,6 +78,7 @@ _HISTORY_TABLE = "migration_history"
 # for a different key is retried. A same-key conflict is still never
 # retried (it surfaces as ``ValidationException`` during the retry).
 _HISTORY_TABLE_PROPERTIES = {
+    HISTORY_FORMAT_PROPERTY: str(HISTORY_FORMAT),
     "write.metadata.metrics.column.version": "full",
     "write.metadata.metrics.column.namespace": "full",
     "commit.retry.num-retries": "20",
@@ -78,6 +96,17 @@ class ConcurrentMigrationError(RuntimeError):
     status is not recorded. Run migrations for a namespace from one job
     at a time (for example a CI concurrency group) or put an external
     lock in front of the runner.
+    """
+
+
+class HistoryFormatError(RuntimeError):
+    """
+    Raised when the history table has a layout this release cannot use.
+
+    The table was written by a newer iceberg-ops (its
+    ``iceberg-ops.history-format`` property is higher than this release
+    supports), or the property is not a number. Nothing is read or
+    written; upgrade iceberg-ops.
     """
 
 
@@ -178,11 +207,64 @@ class MigrationHistory:
 
         if self._table is None:
             try:
-                self._table = self._catalog.load_table(self._table_id)
-                logger.debug("Migration history table found: %s", self._table_id)
+                tbl = self._catalog.load_table(self._table_id)
             except (NoSuchTableError, NoSuchNamespaceError):
                 return None
+            self._check_format(tbl)
+            self._table = tbl
+            logger.debug("Migration history table found: %s", self._table_id)
         return self._table
+
+    def _check_format(self, tbl: Table) -> None:
+        """
+        Refuse a history table written with a newer layout.
+
+        Raises
+        ------
+        HistoryFormatError
+            If the table's ``iceberg-ops.history-format`` property is
+            higher than :data:`HISTORY_FORMAT` or is not an integer.
+        """
+        raw = tbl.properties.get(HISTORY_FORMAT_PROPERTY)
+        if raw is None:
+            return
+        try:
+            found = int(raw)
+        except ValueError:
+            found = None
+        if found is None or found > HISTORY_FORMAT:
+            raise HistoryFormatError(
+                f"History table {self._table_id} has layout {raw!r} "
+                f"({HISTORY_FORMAT_PROPERTY}); this iceberg-ops release reads layout "
+                f"{HISTORY_FORMAT}. Upgrade iceberg-ops to use this catalog's "
+                "migration history."
+            )
+
+    def _stamp_format(self, tbl: Table) -> None:
+        """
+        Record the layout version on a history table that lacks it.
+
+        A table created by release 0.1.0 has no
+        ``iceberg-ops.history-format`` property. It is added after a
+        successful history write, never before: a property commit
+        refreshes the handle, which would discard the baseline the write
+        is checked against. The stamp is best-effort; a failure is
+        logged and the next write tries again.
+        """
+        if HISTORY_FORMAT_PROPERTY in tbl.properties:
+            return
+        try:
+            with tbl.transaction() as tx:
+                tx.set_properties({HISTORY_FORMAT_PROPERTY: str(HISTORY_FORMAT)})
+        except Exception as exc:
+            # The status row is already committed; failing here would
+            # make the runner report a recorded migration as failed.
+            logger.warning(
+                "Could not record the layout version on %s (%s); it will be "
+                "retried on the next history write.",
+                self._table_id,
+                exc,
+            )
 
     def _load_or_create(self) -> Table:
         """Return the history table, creating it and its namespace if needed."""
@@ -202,6 +284,7 @@ class MigrationHistory:
         except TableAlreadyExistsError:
             # Another process created it between our load and create.
             tbl = self._catalog.load_table(self._table_id)
+            self._check_format(tbl)
         self._table = tbl
         return tbl
 
@@ -286,6 +369,7 @@ class MigrationHistory:
                 f"exhausted); status '{status}' of {version} [{namespace}] not "
                 f"recorded. Re-run; upgrade() must be idempotent."
             ) from exc
+        self._stamp_format(tbl)
 
     def record_applied(self, version: str, namespace: str, description: str) -> None:
         """
@@ -369,6 +453,7 @@ class MigrationHistory:
             self._read_found_no_table = True
             return []
         tbl.refresh()
+        self._check_format(tbl)
         rows = tbl.scan(row_filter=_eq("namespace", namespace)).to_arrow().to_pylist()
         return _latest_per_key(rows)
 

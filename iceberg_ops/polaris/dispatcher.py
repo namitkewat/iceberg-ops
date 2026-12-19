@@ -104,11 +104,12 @@ import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
-
-from pyiceberg.table import Table
+from typing import TYPE_CHECKING, Any
 
 from iceberg_ops.polaris.policies import Policy
+
+if TYPE_CHECKING:
+    from pyiceberg.table import Table
 
 logger = logging.getLogger(__name__)
 
@@ -118,8 +119,7 @@ _SNAPSHOT_EXPIRY = "system.snapshot-expiry"
 # Polaris system types that iceberg-ops recognises but never executes.
 _UNSUPPORTED_SYSTEM_TYPES: dict[str, str] = {
     "system.metadata-compaction": (
-        "manifest rewrite is not implemented; iceberg-ops no longer runs a "
-        "data-file rewrite for this type"
+        "manifest rewrite is not implemented, and a data-file rewrite is not run in its place"
     ),
     "system.data-compaction": (
         "not executed from policies in this release (compaction supports file:// tables only)"
@@ -297,7 +297,7 @@ def _handle_snapshot_expiry(
     dry_run: bool,
 ) -> dict[str, Any]:
     """``system.snapshot-expiry`` handler -> ``maintenance.expire_snapshots``."""
-    # Lazy import to keep importing this module cheap.
+    # Imported here so that importing this module does not load PyIceberg.
     from iceberg_ops.maintenance.snapshots import expire_snapshots
 
     content = policy.content

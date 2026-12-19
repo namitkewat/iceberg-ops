@@ -223,6 +223,31 @@ class TestSpecDiffToOps:
             ice_types.NestedField(2, "region", ice_types.StringType(), required=False),
         )
 
+    def test_removed_v1_partition_field_is_not_removed_again(self, memory_catalog) -> None:
+        """On a version 1 table a removed field stays in the spec as a void field."""
+        memory_catalog.create_namespace("ns")
+        spec = PartitionSpec(
+            PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="p")
+        )
+        tbl = memory_catalog.create_table(
+            "ns.t",
+            schema=self._schema_with_region(),
+            partition_spec=spec,
+            properties={"format-version": "1"},
+        )
+        ops = spec_diff_to_ops(current=tbl.spec(), target=PartitionSpec(), schema=tbl.schema())
+        assert [(op.kind, op.args) for op in ops] == [
+            ("remove_partition_field", {"partition_name": "p"})
+        ]
+        with tbl.update_spec() as update:
+            update.remove_field("p")
+        tbl = memory_catalog.load_table("ns.t")
+        assert [str(f.transform) for f in tbl.spec().fields] == ["void"]
+        # The diff has converged: nothing is left to remove.
+        assert (
+            spec_diff_to_ops(current=tbl.spec(), target=PartitionSpec(), schema=tbl.schema()) == []
+        )
+
     def test_add_partition_field_op(self):
         schema = self._schema_with_region()
         cur = PartitionSpec()  # unpartitioned
@@ -302,6 +327,28 @@ class TestSortOrderDiffToOps:
             ),
         )
         assert sort_order_diff_to_ops(current=order, target=order, schema=schema) == []
+
+    def test_unsorted_target_clears_the_order_of_a_table_created_sorted(
+        self, memory_catalog, tmp_path: Path
+    ) -> None:
+        """The generated ``replace_sort_order(..., sort_fields=[])`` runs."""
+        schema = self._schema()
+        order = SortOrder(
+            SortField(
+                source_id=1,
+                transform=IdentityTransform(),
+                direction=SortDirection.ASC,
+                null_order=NullOrder.NULLS_FIRST,
+            ),
+        )
+        memory_catalog.create_namespace("ns")
+        tbl = memory_catalog.create_table("ns.t", schema=schema, sort_order=order)
+        ops = sort_order_diff_to_ops(
+            current=tbl.sort_order(), target=SortOrder(), schema=tbl.schema()
+        )
+        assert [(op.kind, op.args) for op in ops] == [("set_sort_order", {"sort_fields": []})]
+        _migrate_ops(memory_catalog, tmp_path, ops, "t")
+        assert memory_catalog.load_table("ns.t").sort_order().is_unsorted
 
 
 class TestPropertiesDiffToOps:
@@ -973,7 +1020,7 @@ class TestBlockedSteps:
         )
         assert _stmt_kinds(source, "downgrade") == ["Assign", "Raise"]
         assert _ctx_calls(_method_body(source, "downgrade")) == []
-        assert "# ctx.delete_column(target_table, 'email')" in source
+        assert "# ctx.delete_column_if_exists(target_table, 'email')" in source
         assert "# (irreversible) delete_column 'note' cannot be reversed" in source
         # The upgrade is untouched: both steps run.
         assert len(_ctx_calls(_method_body(source, "upgrade"))) == 2
@@ -1290,6 +1337,75 @@ class TestRenameHintValidation:
             rename_hints={"name": "full_name"},
         )
         assert [op.kind for op in ops] == ["rename_column"]
+
+
+class TestIcebergSchemaTargetRenames:
+    """An IcebergSchema target renames by field ID; mismatched IDs must not pass."""
+
+    @staticmethod
+    def _table_schema() -> IcebergSchema:
+        return IcebergSchema(
+            ice_types.NestedField(1, "id", ice_types.LongType(), required=True),
+            ice_types.NestedField(2, "legacy", ice_types.StringType(), required=False),
+            ice_types.NestedField(3, "name", ice_types.StringType(), required=False),
+        )
+
+    def test_rename_onto_an_existing_column_is_refused(self) -> None:
+        """IDs renumbered by hand: 'name' reuses the ID of 'legacy'.
+
+        Unchecked, this became ``delete name`` + ``rename legacy -> name``:
+        the values of ``legacy`` would be read under the name ``name``.
+        """
+        target = IcebergSchema(
+            ice_types.NestedField(1, "id", ice_types.LongType(), required=True),
+            ice_types.NestedField(2, "name", ice_types.StringType(), required=False),
+        )
+        with pytest.raises(ValueError, match="'name' already exists in the current table") as exc:
+            schema_diff_to_ops(current=self._table_schema(), target=target)
+        message = str(exc.value)
+        assert "rename implied by field ID 'legacy' -> 'name'" in message
+        assert "build it from the table's own schema" in message
+
+    def test_rename_whose_old_name_is_kept_is_refused(self) -> None:
+        """Field 2 becomes 'title' while a new field takes the name 'legacy'."""
+        target = IcebergSchema(
+            ice_types.NestedField(1, "id", ice_types.LongType(), required=True),
+            ice_types.NestedField(2, "title", ice_types.StringType(), required=False),
+            ice_types.NestedField(3, "name", ice_types.StringType(), required=False),
+            ice_types.NestedField(9, "legacy", ice_types.StringType(), required=False),
+        )
+        with pytest.raises(ValueError, match="'legacy' is still in the target schema"):
+            schema_diff_to_ops(current=self._table_schema(), target=target)
+
+    def test_rename_by_id_to_a_new_name_still_works(self, memory_catalog, tmp_path: Path) -> None:
+        """Keeping a field's ID and changing its name is a rename; the data follows."""
+        memory_catalog.create_namespace("ns")
+        tbl = memory_catalog.create_table("ns.t", schema=self._table_schema())
+        tbl.append(
+            pa.table(
+                {"id": [1], "legacy": ["old"], "name": ["real"]},
+                schema=tbl.schema().as_arrow(),
+            )
+        )
+        current = tbl.schema()
+        target = IcebergSchema(
+            *[
+                ice_types.NestedField(
+                    f.field_id,
+                    "previous" if f.name == "legacy" else f.name,
+                    f.field_type,
+                    required=f.required,
+                )
+                for f in current.fields
+            ]
+        )
+        ops = schema_diff_to_ops(current=current, target=target)
+        assert [(op.kind, op.args) for op in ops] == [
+            ("rename_column", {"old_name": "legacy", "new_name": "previous"})
+        ]
+        _migrate_ops(memory_catalog, tmp_path, ops, "t")
+        rows = memory_catalog.load_table("ns.t").scan().to_arrow().to_pylist()
+        assert rows == [{"id": 1, "previous": "old", "name": "real"}]
 
 
 # ---------------------------------------------------------------------------
@@ -1620,6 +1736,8 @@ class TestSchemaContractYaml:
             ("columns:\n  - {name: a, type: long, doc: 5}\n", "'doc' must be a string"),
             ("columns:\n  - {name: a, type: 'struct<x: int>'}\n", "Unknown column type"),
             ("columns:\n  - {name: a, type: uint}\n", r"Unknown column type .*decimal\(P,S\)"),
+            ("columns:\n  - {name: a, type: 'decimal(10,2) ; x'}\n", "Unknown column type"),
+            ("columns:\n  - {name: a, type: 'fixed[16]x'}\n", "Unknown column type"),
         ],
         ids=[
             "empty",
@@ -1637,6 +1755,8 @@ class TestSchemaContractYaml:
             "doc-int",
             "nested-type",
             "unknown-type",
+            "decimal-trailing-text",
+            "fixed-trailing-text",
         ],
     )
     def test_invalid_documents_raise_value_error(
@@ -1674,6 +1794,42 @@ def _migrate_ops(catalog: Any, tmp_path: Path, ops: list[MigrationOp], table: st
         version="0001", description="x", ops=ops, target_table=table, out_path=d / "0001_x.py"
     )
     MigrationRunner(catalog, namespace="ns", migrations_dir=str(d)).migrate()
+
+
+class TestNestedContractColumns:
+    """A contract's nested type carries placeholder field ids, not the table's."""
+
+    @staticmethod
+    def _contract(*addr_fields: ice_types.NestedField) -> SchemaContract:
+        return SchemaContract(
+            [
+                ColumnSpec("id", ice_types.LongType(), required=True),
+                ColumnSpec("city", ice_types.StringType()),
+                ColumnSpec("addr", ice_types.StructType(*addr_fields)),
+            ],
+            strict=True,
+        )
+
+    def test_equivalent_struct_with_other_ids_is_unchanged(self, memory_catalog) -> None:
+        """What ``validate()`` accepts, autogenerate must not report as a change."""
+        memory_catalog.create_namespace("ns")
+        tbl = memory_catalog.create_table("ns.t", schema=_addr_schema())
+        contract = self._contract(
+            # Field id 99 and a nested doc: neither is part of the comparison.
+            ice_types.NestedField(99, "city", ice_types.StringType(), required=False, doc="town")
+        )
+        assert contract.validate(tbl) == []
+        assert schema_diff_to_ops(current=tbl.schema(), target=contract) == []
+
+    def test_real_nested_difference_is_still_reported(self) -> None:
+        contract = self._contract(
+            ice_types.NestedField(99, "city", ice_types.StringType(), required=False),
+            ice_types.NestedField(100, "zip", ice_types.StringType(), required=False),
+        )
+        ops = schema_diff_to_ops(current=_addr_schema(), target=contract)
+        assert [(op.kind, op.args["name"]) for op in ops] == [("type_change", "addr")]
+        upgrade_reasons, _ = _blocking_reasons(ops)
+        assert len(upgrade_reasons) == 1
 
 
 class TestDottedNames:
@@ -1745,6 +1901,28 @@ class TestFormatVersion:
             current=_id_only(), target=self._contract(type_str), format_version=3
         )
         assert [op.kind for op in ops] == ["add_column"]
+
+    @pytest.mark.parametrize(
+        "arrow_t", [pa.timestamp("ns"), pa.timestamp("ns", tz="UTC")], ids=["ns", "ns-utc"]
+    )
+    def test_arrow_nanosecond_target_rejected_for_v2_table(self, arrow_t: pa.DataType) -> None:
+        """A pa.Schema target keeps nanosecond precision instead of dropping it."""
+        target = pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("c", arrow_t)])
+        with pytest.raises(
+            ValueError, match="needs table format version 3; the table is version 2"
+        ):
+            schema_diff_to_ops(current=_id_only(), target=target, format_version=2)
+
+    def test_nanosecond_column_round_trips_through_an_arrow_target(self) -> None:
+        """``schema.as_arrow()`` of a table with a nanosecond column diffs to nothing."""
+        current = IcebergSchema(
+            ice_types.NestedField(1, "id", ice_types.LongType(), required=True),
+            ice_types.NestedField(2, "at", ice_types.TimestampNanoType(), required=False),
+            ice_types.NestedField(3, "seen", ice_types.TimestamptzNanoType(), required=False),
+        )
+        assert (
+            schema_diff_to_ops(current=current, target=current.as_arrow(), format_version=3) == []
+        )
 
     def test_check_skipped_without_format_version(self) -> None:
         ops = schema_diff_to_ops(current=_id_only(), target=self._contract("timestamp_ns"))
@@ -1899,8 +2077,100 @@ class TestGeneratedDocstringNotes:
             ops=[_add("email", ice_types.StringType())],
             target_table="t",
         )
-        assert "adopts columns that already exist" in source
+        notes = " ".join(source.split())
+        assert "adopt columns that already exist" in notes
+        assert "skip columns that are already gone" in notes
         assert "Review downgrade()" in source
+
+
+class TestGeneratedRenameInAnotherNamespace:
+    """One generated file is applied to every namespace; tables there may differ."""
+
+    def test_rename_does_not_displace_a_live_column(self, memory_catalog, tmp_path: Path) -> None:
+        memory_catalog.create_namespace("ns")
+        # Diffed against a table without 'full_name' ...
+        ops = schema_diff_to_ops(
+            current=_current_schema(),
+            target=_pa("id", "full_name", "score"),
+            rename_hints={"name": "full_name"},
+        )
+        assert [op.kind for op in ops] == ["rename_column"]
+        # ... but this namespace's table already has a live 'full_name'.
+        schema = pa.schema(
+            [
+                pa.field("id", pa.int64(), nullable=False),
+                pa.field("name", pa.string()),
+                pa.field("score", pa.float64()),
+                pa.field("full_name", pa.string()),
+            ]
+        )
+        tbl = memory_catalog.create_table("ns.users", schema=schema)
+        tbl.append(
+            pa.table(
+                {"id": [1], "name": ["n"], "score": [1.0], "full_name": ["live"]}, schema=schema
+            )
+        )
+        d = _migrations_dir(tmp_path)
+        write_autogenerated_revision(
+            version="0001",
+            description="x",
+            ops=ops,
+            target_table="users",
+            out_path=d / "0001_x.py",
+        )
+        runner = MigrationRunner(memory_catalog, namespace="ns", migrations_dir=str(d))
+        with pytest.raises(RuntimeError, match="already has a column 'full_name'"):
+            runner.migrate()
+        tbl = memory_catalog.load_table("ns.users")
+        assert [f.name for f in tbl.schema().fields] == ["id", "name", "score", "full_name"]
+        assert tbl.scan().to_arrow().column("full_name").to_pylist() == ["live"]
+
+
+class TestGeneratedUpgradeIsRerunnable:
+    """A generated upgrade that failed half-way can simply be run again."""
+
+    def test_rerun_after_partial_apply(self, memory_catalog, tmp_path: Path) -> None:
+        memory_catalog.create_namespace("ns")
+        memory_catalog.create_table(
+            "ns.t",
+            schema=pa.schema([pa.field("id", pa.int64()), pa.field("old", pa.string())]),
+        )
+        ops = [
+            MigrationOp(kind="delete_column", args={"name": "old"}),
+            _add("new", ice_types.StringType()),
+        ]
+        d = _migrations_dir(tmp_path)
+        write_autogenerated_revision(
+            version="0001", description="x", ops=ops, target_table="t", out_path=d / "0001_x.py"
+        )
+        # The first step already committed in an earlier, interrupted run.
+        with memory_catalog.load_table("ns.t").update_schema() as upd:
+            upd.delete_column("old")
+
+        MigrationRunner(memory_catalog, namespace="ns", migrations_dir=str(d)).migrate()
+
+        tbl = memory_catalog.load_table("ns.t")
+        assert [f.name for f in tbl.schema().fields] == ["id", "new"]
+
+    def test_downgrade_of_an_add_can_run_twice(self, memory_catalog, tmp_path: Path) -> None:
+        memory_catalog.create_namespace("ns")
+        memory_catalog.create_table("ns.t", schema=pa.schema([pa.field("id", pa.int64())]))
+        d = _migrations_dir(tmp_path)
+        write_autogenerated_revision(
+            version="0001",
+            description="x",
+            ops=[_add("email", ice_types.StringType())],
+            target_table="t",
+            out_path=d / "0001_x.py",
+        )
+        runner = MigrationRunner(memory_catalog, namespace="ns", migrations_dir=str(d))
+        runner.migrate()
+        # The column is already gone when the rollback runs.
+        with memory_catalog.load_table("ns.t").update_schema() as upd:
+            upd.delete_column("email")
+        runner.rollback()
+        tbl = memory_catalog.load_table("ns.t")
+        assert [f.name for f in tbl.schema().fields] == ["id"]
 
 
 class TestWriteRevisionRace:

@@ -10,6 +10,7 @@ from iceberg_ops.core.types import (
     arrow_type_to_iceberg,
     iceberg_type_to_arrow,
     is_allowed_promotion,
+    required_format_version,
 )
 
 
@@ -29,13 +30,17 @@ class TestArrowToIceberg:
             (pa.binary(), ice_types.BinaryType()),
             (pa.large_binary(), ice_types.BinaryType()),
             (pa.date32(), ice_types.DateType()),
-            (pa.date64(), ice_types.DateType()),
             (pa.timestamp("us"), ice_types.TimestampType()),
+            (pa.timestamp("ms"), ice_types.TimestampType()),
+            (pa.timestamp("s"), ice_types.TimestampType()),
             (pa.timestamp("us", tz="UTC"), ice_types.TimestamptzType()),
+            (pa.timestamp("ms", tz="+00:00"), ice_types.TimestamptzType()),
+            (pa.timestamp("us", tz="Etc/UTC"), ice_types.TimestamptzType()),
+            (pa.timestamp("ns"), ice_types.TimestampNanoType()),
+            (pa.timestamp("ns", tz="UTC"), ice_types.TimestamptzNanoType()),
             (pa.decimal128(10, 2), ice_types.DecimalType(precision=10, scale=2)),
             (pa.decimal128(38, 10), ice_types.DecimalType(precision=38, scale=10)),
             (pa.time64("us"), ice_types.TimeType()),
-            (pa.time32("ms"), ice_types.TimeType()),
             (pa.binary(16), ice_types.FixedType(16)),
             (pa.string_view(), ice_types.StringType()),
             (pa.binary_view(), ice_types.BinaryType()),
@@ -46,6 +51,57 @@ class TestArrowToIceberg:
         self, arrow_t: pa.DataType, iceberg_t: ice_types.IcebergType
     ) -> None:
         assert arrow_type_to_iceberg(arrow_t) == iceberg_t
+
+    @pytest.mark.parametrize(
+        ("arrow_t", "hint"),
+        [
+            (pa.date64(), "pa.date32()"),
+            (pa.time32("s"), 'pa.time64("us")'),
+            (pa.time32("ms"), 'pa.time64("us")'),
+            (pa.time64("ns"), 'pa.time64("us")'),
+            (pa.timestamp("us", tz="America/New_York"), 'tz="UTC"'),
+            (pa.timestamp("ns", tz="Europe/Paris"), 'tz="UTC"'),
+        ],
+    )
+    def test_time_types_pyiceberg_cannot_write_are_rejected(
+        self, arrow_t: pa.DataType, hint: str
+    ) -> None:
+        """The mapping follows PyIceberg's Arrow conversion, which rejects these."""
+        from pyiceberg.io.pyarrow import _ConvertToIcebergWithoutIDs, visit_pyarrow
+
+        with pytest.raises(ValueError, match="Cannot map Arrow type") as excinfo:
+            arrow_type_to_iceberg(arrow_t)
+        assert hint in str(excinfo.value)
+        with pytest.raises(TypeError):
+            visit_pyarrow(arrow_t, _ConvertToIcebergWithoutIDs())
+
+    @pytest.mark.parametrize(
+        "iceberg_t",
+        [
+            ice_types.BooleanType(),
+            ice_types.IntegerType(),
+            ice_types.LongType(),
+            ice_types.FloatType(),
+            ice_types.DoubleType(),
+            ice_types.StringType(),
+            ice_types.BinaryType(),
+            ice_types.DateType(),
+            ice_types.TimeType(),
+            ice_types.TimestampType(),
+            ice_types.TimestamptzType(),
+            ice_types.TimestampNanoType(),
+            ice_types.TimestamptzNanoType(),
+            ice_types.UUIDType(),
+            ice_types.FixedType(16),
+            ice_types.FixedType(4),
+            ice_types.DecimalType(10, 2),
+            ice_types.DecimalType(38, 0),
+        ],
+        ids=str,
+    )
+    def test_iceberg_primitives_round_trip(self, iceberg_t: ice_types.IcebergType) -> None:
+        """Iceberg -> Arrow -> Iceberg returns the same type, nanoseconds included."""
+        assert arrow_type_to_iceberg(iceberg_type_to_arrow(iceberg_t)) == iceberg_t
 
     @pytest.mark.skipif(not hasattr(pa, "uuid"), reason="pa.uuid() needs a newer pyarrow")
     def test_uuid_extension(self) -> None:
@@ -180,3 +236,46 @@ class TestIsAllowedPromotion:
         self, old: ice_types.IcebergType, new: ice_types.IcebergType, allowed: bool
     ) -> None:
         assert is_allowed_promotion(old, new) is allowed
+
+
+class TestRequiredFormatVersion:
+    @pytest.mark.parametrize(
+        ("iceberg_t", "version"),
+        [
+            (ice_types.LongType(), 1),
+            (ice_types.TimestampType(), 1),
+            (ice_types.TimestampNanoType(), 3),
+            (ice_types.TimestamptzNanoType(), 3),
+            (
+                ice_types.StructType(
+                    ice_types.NestedField(1, "at", ice_types.TimestampNanoType(), required=False)
+                ),
+                3,
+            ),
+            (
+                ice_types.ListType(
+                    element_id=1,
+                    element_type=ice_types.TimestampNanoType(),
+                    element_required=False,
+                ),
+                3,
+            ),
+            (
+                ice_types.StructType(
+                    ice_types.NestedField(1, "n", ice_types.LongType(), required=False)
+                ),
+                1,
+            ),
+        ],
+        ids=[
+            "long",
+            "timestamp",
+            "timestamp_ns",
+            "timestamptz_ns",
+            "struct-ns",
+            "list-ns",
+            "struct",
+        ],
+    )
+    def test_lowest_version(self, iceberg_t: ice_types.IcebergType, version: int) -> None:
+        assert required_format_version(iceberg_t) == version

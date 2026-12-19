@@ -31,6 +31,11 @@ The runner supports two directory layouts:
    When the runner's namespace matches a subdirectory name under
    ``migrations_dir``, that subdirectory is used automatically. If no
    matching subdirectory exists, the flat layout is used as a fallback.
+   When the flat directory holds no migration files but other
+   subdirectories do, a namespace without a subdirectory is an error
+   (it is most likely mistyped). A namespace that is not a single path
+   component (it contains a path separator or is ``..``) never selects
+   a subdirectory.
 
 Concurrent runs
 ---------------
@@ -101,6 +106,7 @@ from iceberg_ops.history import (
     MigrationHistory,
 )
 from iceberg_ops.migration import BaseMigration, MigrationContext
+from iceberg_ops.scaffolding import namespace_subdir
 
 logger = logging.getLogger(__name__)
 
@@ -238,8 +244,10 @@ class MigrationRunner:
         Raises
         ------
         FileNotFoundError
-            If *migrations_dir* does not exist. An existing but empty
-            directory yields an empty list.
+            If *migrations_dir* does not exist, or it holds migration
+            files only in subdirectories and none is named after this
+            namespace. An existing but empty directory yields an empty
+            list.
         RuntimeError
             If a migration file fails to import or instantiate, its
             ``version`` does not match the filename prefix, or two files
@@ -251,15 +259,17 @@ class MigrationRunner:
                 "(run `iceberg-ops init` or pass --migrations-dir)"
             )
 
-        ns_dir = os.path.join(self._mig_dir, self._namespace)
-        search_dir = ns_dir if os.path.isdir(ns_dir) else self._mig_dir
+        ns_dir = namespace_subdir(self._mig_dir, self._namespace)
+        search_dir = str(ns_dir) if ns_dir is not None else self._mig_dir
         logger.debug("Migration discovery directory: %s", search_dir)
+
+        filenames = [f for f in sorted(os.listdir(search_dir)) if _MIGRATION_FILENAME_RE.match(f)]
+        if not filenames and ns_dir is None:
+            self._refuse_unknown_namespace_dir()
 
         migrations: list[BaseMigration] = []
         seen: dict[str, str] = {}
-        for filename in sorted(os.listdir(search_dir)):
-            if not _MIGRATION_FILENAME_RE.match(filename):
-                continue
+        for filename in filenames:
             filepath = os.path.join(search_dir, filename)
             mig = self._load_migration(filepath)
             if mig is None:
@@ -279,6 +289,38 @@ class MigrationRunner:
             migrations.append(mig)
 
         return sorted(migrations, key=lambda m: m.version)
+
+    def _refuse_unknown_namespace_dir(self) -> None:
+        """
+        Raise when a per-namespace layout has no directory for this namespace.
+
+        Called when the flat directory holds no migration file and no
+        subdirectory matches the namespace. If other subdirectories do
+        hold migration files, the project keeps one directory per
+        namespace and this namespace is most likely mistyped; reporting
+        "up to date" would hide that.
+
+        Raises
+        ------
+        FileNotFoundError
+            If at least one other subdirectory holds migration files.
+        """
+        others = sorted(
+            entry
+            for entry in os.listdir(self._mig_dir)
+            if os.path.isdir(os.path.join(self._mig_dir, entry))
+            and any(
+                _MIGRATION_FILENAME_RE.match(name)
+                for name in os.listdir(os.path.join(self._mig_dir, entry))
+            )
+        )
+        if others:
+            raise FileNotFoundError(
+                f"No migrations for namespace {self._namespace!r} in "
+                f"{os.path.abspath(self._mig_dir)}: it has no directory of that name "
+                f"and no migration files of its own. Namespace directories found: "
+                f"{', '.join(others)}."
+            )
 
     @staticmethod
     def _load_migration(filepath: str) -> BaseMigration | None:

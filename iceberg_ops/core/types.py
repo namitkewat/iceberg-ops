@@ -28,6 +28,10 @@ Public API
     existing column: ``int -> long``, ``float -> double`` and decimal
     precision widening at the same scale.
 
+``required_format_version(t)``
+    The lowest table format version that can hold a type (3 for
+    nanosecond timestamps and the other types added in version 3).
+
 Usage
 -----
 ::
@@ -42,7 +46,7 @@ from __future__ import annotations
 
 import pyarrow as pa
 from pyiceberg import types as ice_types
-from pyiceberg.io.pyarrow import schema_to_pyarrow
+from pyiceberg.io.pyarrow import UTC_ALIASES, schema_to_pyarrow
 from pyiceberg.schema import Schema as IcebergSchema
 
 
@@ -60,9 +64,12 @@ def arrow_type_to_iceberg(t: pa.DataType) -> ice_types.IcebergType:
     ice_types.IcebergType
         The matching Iceberg type. ``int8`` / ``int16`` / ``int32``
         collapse to ``IntegerType`` (32-bit); ``int64`` becomes
-        ``LongType``. Timestamps with a timezone become
-        ``TimestamptzType`` and naive timestamps become ``TimestampType``.
-        ``time32`` / ``time64`` become ``TimeType``,
+        ``LongType``. Second, millisecond and microsecond timestamps
+        become ``TimestampType``, or ``TimestamptzType`` when they carry
+        a UTC time zone; nanosecond timestamps become
+        ``TimestampNanoType`` / ``TimestamptzNanoType``, which need a
+        format-version-3 table. ``date32`` becomes ``DateType`` and
+        ``time64("us")`` becomes ``TimeType``,
         ``fixed_size_binary(n)`` becomes ``FixedType(n)``, the
         ``arrow.uuid`` extension type becomes ``UUIDType``, the
         ``string_view`` / ``binary_view`` types map like their plain
@@ -75,9 +82,11 @@ def arrow_type_to_iceberg(t: pa.DataType) -> ice_types.IcebergType:
         For types with no Iceberg primitive equivalent: nested types
         (lists, structs, maps — the caller must handle these), unsigned
         integers (Iceberg has none), decimals with more than 38 digits
-        or a negative scale or one above the precision, and anything
-        else unmapped. The message always starts with
-        ``"Cannot map Arrow type"``.
+        or a negative scale or one above the precision, the time types
+        PyIceberg cannot write to an Iceberg column (``date64``,
+        ``time32``, ``time64("ns")``, and timestamps in a time zone
+        other than UTC), and anything else unmapped. The message always
+        starts with ``"Cannot map Arrow type"``.
 
     Example
     -------
@@ -108,12 +117,34 @@ def arrow_type_to_iceberg(t: pa.DataType) -> ice_types.IcebergType:
         return ice_types.BinaryType()
     if pa.types.is_fixed_size_binary(t):
         return ice_types.FixedType(t.byte_width)
-    if pa.types.is_date32(t) or pa.types.is_date64(t):
+    # The date and time rules follow PyIceberg's own Arrow conversion, so
+    # a column declared from an Arrow type can also be written with it.
+    if pa.types.is_date32(t):
         return ice_types.DateType()
+    if pa.types.is_date64(t):
+        raise ValueError(
+            f"Cannot map Arrow type {t} to an Iceberg type: an Iceberg date is a "
+            "day count; use pa.date32()."
+        )
     if pa.types.is_time(t):
-        return ice_types.TimeType()
+        if pa.types.is_time64(t) and t.unit == "us":
+            return ice_types.TimeType()
+        raise ValueError(
+            f"Cannot map Arrow type {t} to an Iceberg type: an Iceberg time has "
+            'microsecond precision; use pa.time64("us").'
+        )
     if pa.types.is_timestamp(t):
-        # tz-aware → timestamptz; naive → timestamp
+        if t.tz is not None and t.tz not in UTC_ALIASES:
+            raise ValueError(
+                f"Cannot map Arrow type {t} to an Iceberg type: an Iceberg "
+                'timestamptz is stored in UTC; convert the values and use tz="UTC".'
+            )
+        if t.unit == "ns":
+            # Format version 3 types; see required_format_version().
+            if t.tz is not None:
+                return ice_types.TimestamptzNanoType()
+            return ice_types.TimestampNanoType()
+        # Second and millisecond values are upcast to microseconds on write.
         if t.tz is not None:
             return ice_types.TimestamptzType()
         return ice_types.TimestampType()
@@ -136,6 +167,42 @@ def arrow_type_to_iceberg(t: pa.DataType) -> ice_types.IcebergType:
     else:
         detail = "no Iceberg equivalent"
     raise ValueError(f"Cannot map Arrow type {t} to an Iceberg type: {detail}.")
+
+
+def required_format_version(t: ice_types.IcebergType) -> int:
+    """
+    Return the lowest table format version that can hold *t*.
+
+    Nested fields count: a struct holding a nanosecond timestamp needs
+    format version 3 like the timestamp itself.
+
+    Parameters
+    ----------
+    t : ice_types.IcebergType
+        The Iceberg type to check.
+
+    Returns
+    -------
+    int
+        ``1`` for types every table can hold, ``3`` for the types added
+        in format version 3 (nanosecond timestamps, ``unknown``,
+        geometry and geography).
+
+    Example
+    -------
+    >>> required_format_version(ice_types.LongType())
+    1
+    >>> required_format_version(ice_types.TimestampNanoType())
+    3
+    """
+    from pyiceberg.schema import index_by_id
+
+    versions = [int(t.minimum_format_version())]
+    if not t.is_primitive:
+        versions.extend(
+            int(f.field_type.minimum_format_version()) for f in index_by_id(t).values()
+        )
+    return max(versions)
 
 
 def is_allowed_promotion(old: ice_types.IcebergType, new: ice_types.IcebergType) -> bool:

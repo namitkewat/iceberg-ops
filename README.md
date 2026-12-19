@@ -33,14 +33,13 @@ recorded in a history table that lives next to your data.
 - **Autogenerate.** `revision --autogenerate` diffs a live table against a
   YAML schema contract or a `pyarrow.Schema` and writes a migration file
   for you to review. Renames come from explicit `--rename-hint old:new`
-  pairs. A step that cannot run (an incompatible type change, or a nested
-  type change in a Python `pyiceberg.schema.Schema` target) makes the
-  generated `upgrade()` raise, and a step that cannot be undone (a column
-  drop, a type widening) makes the generated `downgrade()` raise, before
-  any step runs. With a `pyarrow.Schema` target, existing struct, list
-  and map columns are not compared and are treated as unchanged; write
-  changes to them by hand. The CLI diffs columns; the Python API also
-  diffs partition spec, sort order and table properties.
+  pairs. A step that cannot run makes the generated `upgrade()` raise,
+  and a step that cannot be undone makes the generated `downgrade()`
+  raise, before any step runs. Changes to struct, list and map columns
+  are written by hand. The CLI diffs columns; the Python API also diffs
+  partition spec, sort order and table properties. The
+  [autogenerate guide](https://namitkewat.github.io/iceberg-ops/autogenerate.html)
+  lists what is and is not compared.
 - **History in your catalog.** `_iceberg_ops.migration_history` is an
   Iceberg table in the same catalog, holding the latest status of each
   version per namespace. There is no extra database to run.
@@ -150,7 +149,7 @@ extra: PyIceberg's REST client is part of the core install. The `[rest]`
 and `[contracts]` extras are accepted as aliases but add nothing to the
 core install.
 
-Requires Python 3.12 or later (CI tests 3.12, 3.13 and 3.14), PyIceberg
+Requires Python 3.12 or later (CI tests 3.12 to 3.15), PyIceberg
 `>=0.12.0,<0.13` and PyArrow `>=18`. iceberg-ops does not use NumPy, but
 PyArrow 26 and later refuse to import next to NumPy 1.x: if your
 environment pins NumPy 1.x, also pin `pyarrow<26`.
@@ -200,7 +199,7 @@ namespace.
   after creating), `drop_table_if_exists`, `load_table`
 - Columns: `add_column`, `enforce_column` (idempotent, with opt-in
   `legacy_archival` for type changes Iceberg cannot promote),
-  `enforce_rename`, `delete_column`
+  `enforce_rename`, `delete_column`, `delete_column_if_exists`
 - Layout: `update_partition_spec`, `replace_sort_order`,
   `set_clustering_keys`
 - Properties: `set_table_properties`, `unset_table_properties`,
@@ -266,13 +265,14 @@ properties, shipped as a Python library and CLI on top of PyIceberg.
 
 ## How it compares
 
-As of November 2026:
+As of December 2026:
 
 | If you want to... | Consider |
 |---|---|
 | Ship ordered, reviewable schema changes with up/down revisions, a history table and `stamp`, without a cluster | **iceberg-ops** |
 | Declare tables as infrastructure and let `terraform plan` / `apply` converge them | The Apache Iceberg Terraform provider |
 | Declare the desired end state and have a tool plan and apply the difference, with approvals | A desired-state planner for Iceberg metadata |
+| Manage Iceberg tables that Snowflake manages, with drift detection and policy checks | Flyway Enterprise or Atlas (commercial, Snowflake only) |
 | Run one-off DDL from an engine you already operate | Spark, Trino or Flink `ALTER TABLE` |
 | Version the schema of a relational database | Alembic (the model iceberg-ops follows), Flyway and similar tools |
 | Compact and clean up tables at object-storage scale | Your catalog's managed maintenance, Iceberg's Spark procedures, or a dedicated optimizer |
@@ -285,7 +285,7 @@ and keeps the code that undoes them next to the code that applied them.
 
 | | |
 |---|---|
-| Python | 3.12 or later; CI tests 3.12, 3.13 and 3.14 |
+| Python | 3.12 or later; CI tests 3.12 to 3.15 |
 | PyIceberg | `>=0.12.0,<0.13` |
 | PyArrow | `>=18` |
 | Catalogs, CLI | `--catalog sqlite`; any catalog PyIceberg can load, through `--catalog-name` or `--catalog glue/rest/hive/s3tables` |
@@ -332,7 +332,7 @@ focuses.
 
 Alpha. The test suite (more than 1,000 tests) runs against real SQLite and
 in-memory PyIceberg catalogs, without mocking PyIceberg, on Linux
-(Python 3.12 to 3.14) and Windows (Python 3.12).
+(Python 3.12 to 3.15) and Windows (Python 3.12).
 
 Next up, from the [roadmap](https://github.com/namitkewat/iceberg-ops/blob/main/ROADMAP.md):
 

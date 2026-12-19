@@ -47,9 +47,11 @@ Scope
   written as a Python literal (``repr``), so a generated file always
   compiles and cannot run code smuggled in through a column name or a
   ``-m`` message.
-- Schema column ops handle primitive Iceberg types. Type changes are
-  emitted only for Iceberg type promotions (``int -> long``,
-  ``float -> double``, decimal precision widening at the same scale).
+- Schema column ops handle primitive Iceberg types. A type change runs
+  only when it is an Iceberg type promotion (``int -> long``,
+  ``float -> double``, decimal precision widening at the same scale);
+  any other type change is still emitted, as a step that makes the
+  generated ``upgrade()`` raise.
 - Column names containing a dot are refused: the ``MigrationContext``
   helpers read a dot as a nested struct path.
 - Steps that cannot run as generated (incompatible type changes, nested
@@ -83,8 +85,17 @@ from pyiceberg.schema import Schema as IcebergSchema
 from pyiceberg.table.sorting import NullOrder, SortDirection, SortOrder
 from pyiceberg.transforms import IdentityTransform, VoidTransform
 
-from iceberg_ops.core.schema import SchemaContract, diff_schemas
-from iceberg_ops.core.types import arrow_type_to_iceberg, is_allowed_promotion
+from iceberg_ops.core.schema import (
+    SchemaContract,
+    _types_equivalent,
+    diff_schemas,
+    layout_references,
+)
+from iceberg_ops.core.types import (
+    arrow_type_to_iceberg,
+    is_allowed_promotion,
+    required_format_version,
+)
 from iceberg_ops.scaffolding import _docstring_text
 
 logger = logging.getLogger(__name__)
@@ -249,13 +260,18 @@ def _normalise_target(
     """Convert any supported ``target`` representation into an
     ID-aligned :class:`IcebergSchema` ready for :func:`diff_schemas`.
 
-    - :class:`IcebergSchema`: passed through (caller is responsible for IDs).
+    - :class:`IcebergSchema`: passed through. Its field IDs must be the
+      table's own; :func:`schema_diff_to_ops` rejects the renames that
+      mismatched IDs most often produce.
     - :class:`pa.Schema`: each field's type is mapped via
       :func:`_arrow_field_to_iceberg_type`; ``required`` is the inverse
       of Arrow's ``nullable`` flag; ``doc`` is taken from Arrow's field
       metadata under the ``b"doc"`` key when present.
     - :class:`SchemaContract`: ``ColumnSpec`` already carries
-      everything; we just translate to the tuple form.
+      everything; we just translate to the tuple form. A nested column
+      type that is equivalent to the table's (same names, types and
+      nullability, whatever its field ids and nested docs) counts as
+      unchanged, as it does in :meth:`SchemaContract.validate`.
     """
     if isinstance(target, IcebergSchema):
         return target
@@ -275,8 +291,21 @@ def _normalise_target(
                 )
             )
     elif isinstance(target, SchemaContract):
+        source_of = {new: old for old, new in rename_hints.items()}
+        current_by_name = {cf.name: cf for cf in current.fields}
         for col in target.columns:
-            fields.append((col.name, col.type, col.doc, col.required))
+            col_type = col.type
+            existing = current_by_name.get(source_of.get(col.name, col.name))
+            if (
+                existing is not None
+                and not col_type.is_primitive
+                and _types_equivalent(existing.field_type, col_type)
+            ):
+                # The field ids inside a nested contract type are
+                # placeholders. When the type describes the column as it
+                # is, keep the table's own type so the diff sees no change.
+                col_type = existing.field_type
+            fields.append((col.name, col_type, col.doc, col.required))
     else:
         raise TypeError(
             f"Unsupported target type {type(target).__name__}: "
@@ -304,21 +333,34 @@ def _validate_rename_hints(
     hints: dict[str, str],
     current_names: Iterable[str],
     target_names: Iterable[str],
+    *,
+    source: str = "rename hint",
 ) -> None:
-    """Reject rename hints that would silently lose or corrupt columns.
+    """Reject renames that would silently lose or corrupt columns.
+
+    Parameters
+    ----------
+    hints : dict of str to str
+        ``{old_name: new_name}`` pairs: explicit rename hints, or the
+        renames an :class:`IcebergSchema` target implies through its
+        field IDs.
+    current_names, target_names : iterable of str
+        Top-level column names of the current and the target schema.
+    source : str, optional
+        How the renames were obtained; starts each error message.
 
     Raises
     ------
     ValueError
-        When a hint's old name is not a current column, its new name is
-        not a target column, the old name is still in the target, the
+        When a rename's old name is not a current column, its new name
+        is not a target column, the old name is still in the target, the
         new name already exists in the current table (swaps and chained
-        renames need two migrations), or two hints share a new name.
+        renames need two migrations), or two renames share a new name.
     """
     current_set, target_set = set(current_names), set(target_names)
     claimed: dict[str, str] = {}
     for old, new in hints.items():
-        label = f"rename hint {old!r} -> {new!r}"
+        label = f"{source} {old!r} -> {new!r}"
         if old not in current_set:
             raise ValueError(f"{label}: {old!r} is not a column of the current table.")
         if new not in target_set:
@@ -427,48 +469,6 @@ def _ignored_attribute_changes(
     return notes
 
 
-def _required_format_version(t: ice_types.IcebergType) -> int:
-    """Lowest table format version that can hold *t* (nested fields included)."""
-    from pyiceberg.schema import index_by_id
-
-    versions = [int(t.minimum_format_version())]
-    if not t.is_primitive:
-        versions.extend(
-            int(f.field_type.minimum_format_version()) for f in index_by_id(t).values()
-        )
-    return max(versions)
-
-
-def _layout_references(
-    field: ice_types.NestedField,
-    current: IcebergSchema,
-    spec: PartitionSpec | None,
-    sort_order: SortOrder | None,
-) -> list[str]:
-    """Describe what in the table layout references *field* or its children.
-
-    Checks the identifier fields of ``current`` and, when given, the
-    non-void fields of ``spec`` and the fields of ``sort_order`` -
-    the references PyIceberg refuses to leave dangling when a column is
-    deleted.
-    """
-    from pyiceberg.schema import index_by_id
-
-    ids = {field.field_id, *index_by_id(field.field_type)}
-    refs: list[str] = []
-    if spec is not None:
-        refs.extend(
-            f"partition field {pf.name!r}"
-            for pf in spec.fields
-            if pf.source_id in ids and not isinstance(pf.transform, VoidTransform)
-        )
-    if sort_order is not None and any(sf.source_id in ids for sf in sort_order.fields):
-        refs.append("the sort order")
-    if ids & set(current.identifier_field_ids):
-        refs.append("the identifier fields")
-    return refs
-
-
 def _check_op_names(ops: list[MigrationOp]) -> None:
     """Refuse ops on column names that contain a dot.
 
@@ -508,7 +508,7 @@ def _check_format_version(ops: list[MigrationOp], format_version: int) -> None:
         if key is None:
             continue
         ice_type = op.args[key]
-        needed = _required_format_version(ice_type)
+        needed = required_format_version(ice_type)
         if needed > format_version:
             raise ValueError(
                 f"column {op.args['name']!r}: {ice_type} needs table format version "
@@ -583,7 +583,10 @@ def schema_diff_to_ops(
         If a rename hint is inconsistent with the two schemas (unknown
         old or new name, old name kept, new name already present, two
         hints sharing a new name), if hints are combined with an
-        :class:`IcebergSchema` target, if the target repeats a column
+        :class:`IcebergSchema` target, if the field IDs of an
+        :class:`IcebergSchema` target imply a rename that breaks the
+        same rules (its new name already exists in the table, or its
+        old name is still in the target), if the target repeats a column
         name, if a target column type cannot be mapped, if an op names
         a column containing ``"."`` (the ``MigrationContext`` helpers
         read a dot as a nested struct path), or if *format_version* is
@@ -629,6 +632,26 @@ def schema_diff_to_ops(
     target_iceberg = _normalise_target(target, current, hints)
     diff = diff_schemas(current, target_iceberg)
 
+    if isinstance(target, IcebergSchema):
+        # Renames come from matching field IDs. A target whose IDs are not
+        # the table's own turns an unrelated pair of columns into a
+        # "rename", which would move one column's data under another
+        # column's name. Hold these renames to the rules for hints.
+        implied = {str(c.old_name): c.name for c in diff.changed if c.change_type == "renamed"}
+        try:
+            _validate_rename_hints(
+                implied,
+                (f.name for f in current.fields),
+                target_names,
+                source="rename implied by field ID",
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"{exc} An IcebergSchema target identifies columns by field ID: "
+                "build it from the table's own schema so that the IDs match, or "
+                "use a pa.Schema or SchemaContract target with rename hints."
+            ) from exc
+
     target_by_id = {f.field_id: f for f in target_iceberg.fields}
     current_by_id = {f.field_id: f for f in current.fields}
 
@@ -641,7 +664,7 @@ def schema_diff_to_ops(
         for removed in diff.removed:
             assert removed.field_id is not None
             args: dict[str, Any] = {"name": removed.name}
-            refs = _layout_references(current_by_id[removed.field_id], current, spec, sort_order)
+            refs = layout_references(current_by_id[removed.field_id], current, spec, sort_order)
             if refs:
                 args["referenced_by"] = refs
             ops.append(MigrationOp(kind="delete_column", args=args))
@@ -687,7 +710,7 @@ def schema_diff_to_ops(
                 )
             )
 
-    # Adds last - for type_change semantics described above.
+    # Adds last, after the renames, deletes and type changes above.
     for added in diff.added:
         assert added.field_id is not None
         target_field = target_by_id[added.field_id]
@@ -774,8 +797,15 @@ def spec_diff_to_ops(
       ``transform_source`` is Python source such as
       ``"transforms.DayTransform()"``.
     """
-    current_by_name = {f.name: f for f in current.fields}
-    target_by_name = {f.name: f for f in target.fields}
+    # A void field is a partition field that was already removed (a
+    # format-version-1 table keeps it in the spec): it is not part of
+    # either side of the comparison.
+    current_by_name = {
+        f.name: f for f in current.fields if not isinstance(f.transform, VoidTransform)
+    }
+    target_by_name = {
+        f.name: f for f in target.fields if not isinstance(f.transform, VoidTransform)
+    }
 
     for name, tf in target_by_name.items():
         cf = current_by_name.get(name)
@@ -987,7 +1017,7 @@ def _render_add_column(op: MigrationOp) -> tuple[_Side, _Side]:
     doc = op.args.get("doc")
     doc_src = f", doc={doc!r}" if doc is not None else ""
     type_src = _iceberg_type_to_source(ice_type)
-    downgrade: _Side = [f"ctx.delete_column(target_table, {name!r})"]
+    downgrade: _Side = [f"ctx.delete_column_if_exists(target_table, {name!r})"]
     if type_src is None:
         return (
             _Blocked(
@@ -1010,7 +1040,7 @@ def _render_rename_column(op: MigrationOp) -> tuple[_Side, _Side]:
 
 def _render_delete_column(op: MigrationOp) -> tuple[_Side, _Side]:
     name = op.args["name"]
-    line = f"ctx.delete_column(target_table, {name!r})"
+    line = f"ctx.delete_column_if_exists(target_table, {name!r})"
     downgrade = _Blocked(
         f"delete_column {name!r} cannot be reversed: re-adding creates a new, "
         "empty column (old data only via time travel)"
@@ -1296,11 +1326,12 @@ Migration $version - $doc_description.
      property removal with an unknown old value) make the method raise
      ``NotImplementedError`` before any step runs; the generated calls
      are kept as comments for manual completion.
-   * upgrade() is idempotent and adopts columns that already exist;
-     downgrade() still removes every column this migration lists, even
-     in a namespace whose table already had it. Review downgrade()
-     before rolling back a namespace whose table differed from the one
-     that was diffed.
+   * The column steps of upgrade() are idempotent: they adopt columns
+     that already exist and skip columns that are already gone, so
+     upgrade() can run again after a partial failure. downgrade()
+     removes every column this migration adds, even in a namespace
+     whose table already had it. Review downgrade() before rolling back
+     a namespace whose table differed from the one that was diffed.
    * Nullability and doc changes on existing columns are not emitted.
    * Renames are emitted only for explicit rename hints
      (``--rename-hint old:new``); otherwise a rename appears as a drop

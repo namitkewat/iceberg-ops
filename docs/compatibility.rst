@@ -17,10 +17,11 @@ Python and dependencies
      - Notes
    * - Python
      - 3.12 or later
-     - CI tests 3.12, 3.13 and 3.14 on Linux and 3.12 on Windows, plus
-       one run at the lowest declared dependency versions. Python 3.15
-       is not tested; at release time PyIceberg 0.12.0 published no
-       Python 3.15 wheels.
+     - CI tests 3.12 to 3.15 on Linux and 3.12 on Windows, plus one
+       run at the lowest declared dependency versions. PyIceberg 0.12.0
+       publishes no Python 3.15 wheels, so on 3.15 pip builds it from
+       its source distribution; the package metadata does not list
+       3.15 until PyIceberg ships wheels for it.
    * - PyIceberg
      - ``>=0.12.0,<0.13``
      - Every catalog extra uses the same range.
@@ -193,8 +194,12 @@ Format versions, delete files and deletion vectors
   statistics files.
 * ``table_health_report`` does not account for delete files.
 * Format version 3 features are handled only as far as PyIceberg 0.12
-  supports them. iceberg-ops adds no v3-specific handling and has no v3
-  tests.
+  supports them, and PyIceberg 0.12 cannot create or write version 3
+  tables. iceberg-ops has no tests against a version 3 table. It does
+  refuse to add a version 3 column type (a nanosecond timestamp, for
+  example) to a version 1 or 2 table through ``add_column``,
+  ``enforce_column`` or a generated migration, which PyIceberg 0.12
+  itself would accept.
 
 Concurrency
 -----------

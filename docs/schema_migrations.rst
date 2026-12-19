@@ -45,7 +45,12 @@ Migration file conventions
      - Flat (``migrations/0001_*.py``) or one subdirectory per
        namespace (``migrations/sales/0001_*.py``); a subdirectory named
        after the runner's namespace is used when it exists. A missing
-       migrations directory is an error (``FileNotFoundError``).
+       migrations directory is an error (``FileNotFoundError``). So is
+       a namespace without a subdirectory when the migration files live
+       only in other namespaces' subdirectories: the namespace is most
+       likely mistyped. The namespace is used as a directory name, not
+       a path: a name with a path separator, or ``..``, never selects a
+       subdirectory.
 
 Each ``ctx`` helper call is its own Iceberg commit, so a migration is
 not atomic: if ``upgrade()`` fails half-way, the earlier steps stay
@@ -67,6 +72,22 @@ primitive PyArrow type (``pa.float64()``, ``pa.string()``), which is
 translated to its Iceberg equivalent. Nested types (struct / list /
 map) must be given as PyIceberg types. Table schemas take a
 ``pyarrow.Schema`` or a ``pyiceberg.schema.Schema``.
+
+The date and time translation follows PyIceberg's own, so a column
+declared from an Arrow type can also be written with it:
+
+* ``pa.date32()`` is a date and ``pa.time64("us")`` a time. ``date64``,
+  ``time32`` and ``time64("ns")`` are rejected with ``ValueError``.
+* Second, millisecond and microsecond timestamps become ``timestamp``,
+  or ``timestamptz`` with a UTC time zone (``"UTC"``, ``"+00:00"``,
+  ``"Etc/UTC"``, ``"Z"``). Any other time zone is rejected: Iceberg
+  stores ``timestamptz`` in UTC.
+* Nanosecond timestamps become ``timestamp_ns`` / ``timestamptz_ns``,
+  which need a format-version-3 table. ``add_column`` and
+  ``enforce_column`` refuse a version 3 type on a version 1 or 2 table
+  with ``ValueError`` and leave the table untouched (PyIceberg 0.12
+  itself would accept it and leave the table with a schema its format
+  version does not allow).
 
 **Table lifecycle**
 
@@ -94,11 +115,16 @@ map) must be given as PyIceberg types. Table schemas take a
   contract=None, legacy_archival=False)`` -- ensure the column exists
   with the given type; see the `Behaviour matrix`_ below.
 * ``ctx.enforce_rename(identifier, old_name, new_name, *, doc=None,
-  contract=None)`` -- rename idempotently. Both names must share a
-  parent struct. When both names exist, the blocking column is
-  archived first (see `Rename collisions`_).
+  contract=None, legacy_archival=False)`` -- rename idempotently. Both
+  names must share a parent struct. When both names exist the rename
+  is refused, unless ``legacy_archival=True`` (see
+  `Rename collisions`_).
 * ``ctx.delete_column(identifier, column_name)`` -- metadata-only
   delete. Data files still hold the values (reachable by time travel).
+  Raises if the column does not exist.
+* ``ctx.delete_column_if_exists(identifier, column_name)`` -- the
+  idempotent form: a column that is already gone is skipped, so a
+  re-run ``upgrade()`` does not fail on it.
 
 **Partition spec evolution**
 
@@ -296,14 +322,20 @@ you backfill it.
 Rename collisions
 ~~~~~~~~~~~~~~~~~
 
-``ctx.enforce_rename(table, old, new)`` uses the same archival path
-when both ``old`` and ``new`` exist: the blocking ``new`` column is
-renamed to ``<new>__legacy_N`` (and made optional), then ``old`` is
-renamed to ``new`` and the archived column gets an ``[ARCHIVED]`` doc.
-The same layout check applies (``ValueError`` if the partition spec,
-sort order or identifier fields reference the blocking column). If the
-rename fails, the archive is renamed back (compensating transaction)
-and the error is re-raised.
+When both ``old`` and ``new`` exist, the table already has a live
+column called ``new``. ``ctx.enforce_rename(table, old, new)`` then
+raises ``ValueError`` and leaves the table untouched: moving a live
+column out of the way is never done unasked. This matters when one
+migration file is applied to several namespaces whose tables differ.
+
+Pass ``legacy_archival=True`` to use the same archival path as
+``enforce_column``: the blocking ``new`` column is renamed to
+``<new>__legacy_N`` (and made optional), then ``old`` is renamed to
+``new`` and the archived column gets an ``[ARCHIVED]`` doc. The same
+layout check applies (``ValueError`` if the partition spec, sort order
+or identifier fields reference the blocking column). If the rename
+fails, the archive is renamed back (compensating transaction) and the
+error is re-raised.
 
 The ``__legacy_N`` suffix
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -386,10 +418,14 @@ configurable). It holds one row per ``(version, namespace)`` with the
 latest status (``applied``, ``rolled_back`` or ``failed``, plus the
 error text for a failure). Earlier states are not kept as rows; they
 stay readable by time travel on the history table until its snapshots
-expire. ``plan``, ``status`` and ``history`` only read the catalog: they
-do not create the namespace or the table, which are created on the
-first write. ``plan`` and ``status`` still import every migration file
-(see :ref:`migration-trust-model`).
+expire. The table property ``iceberg-ops.history-format`` records the
+layout of the table (``1`` in this release; a table written by 0.1.0
+has no such property and gets it on the next history write). A release
+that meets a higher number than it knows refuses to read or write the
+history instead of misreading it. ``plan``, ``status`` and ``history``
+only read the catalog: they do not create the namespace or the table,
+which are created on the first write. ``plan`` and ``status`` still
+import every migration file (see :ref:`migration-trust-model`).
 
 ``stamp`` records versions as applied without running ``upgrade()``,
 to adopt iceberg-ops on tables that already exist. It does not check
@@ -438,6 +474,16 @@ project's ``iceberg-ops.yaml``, and modules named by
 ``--target-schema-arrow`` as you would any other code. Do not run these
 commands on an untrusted branch with production credentials, for
 example in a CI job triggered by ``pull_request_target``.
+
+The catalog itself can also come from the working directory. PyIceberg
+reads ``.pyiceberg.yaml`` from ``$PYICEBERG_HOME``, then the home
+directory, then the current directory, and uses the first file it finds.
+On a machine with no such file in the first two places, a
+``.pyiceberg.yaml`` in a cloned project decides where
+``--catalog-name NAME`` connects, and credentials you supply through
+``PYICEBERG_CATALOG__<NAME>__*`` environment variables are sent there.
+Check a cloned project for that file before you run a command with
+credentials in the environment.
 
 Running migrations from Python
 ------------------------------

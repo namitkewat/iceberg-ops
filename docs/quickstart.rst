@@ -138,7 +138,7 @@ Review it before running it. Its migration class reads:
        def downgrade(self, ctx: MigrationContext) -> None:
            target_table = 'orders'
 
-           ctx.delete_column(target_table, 'status')
+           ctx.delete_column_if_exists(target_table, 'status')
            ctx.enforce_rename(target_table, 'order_amount', 'order_total')
 
 Without the ``--rename-hint``, the rename would appear as a drop plus an

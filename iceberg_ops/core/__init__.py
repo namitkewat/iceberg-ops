@@ -14,7 +14,8 @@ schema
     ``ColumnSpec``, ``SchemaContractViolation``, ``SchemaEvolutionHelper``.
 types
     ``arrow_type_to_iceberg``, ``iceberg_type_to_arrow`` — bidirectional
-    primitive type translation between PyArrow and PyIceberg.
+    primitive type translation between PyArrow and PyIceberg;
+    ``is_allowed_promotion``, ``required_format_version``.
 utils
     ``create_arrow_table``, ``upsert_streaming``, ``rollback_to_snapshot``,
     ``get_snapshots``, ``print_time_travel``, ``trace_field_history``.

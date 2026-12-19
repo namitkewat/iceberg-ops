@@ -199,7 +199,7 @@ class TestContracts:
         # 'note' is kept; the only delete is the downgrade of the new column.
         assert "'note'" not in source
         assert source.count("delete_column") == 1
-        assert "ctx.delete_column(target_table, 'email')" in source
+        assert "ctx.delete_column_if_exists(target_table, 'email')" in source
         assert "ctx.enforce_column(target_table, 'email'" in source
 
     def test_nullability_change_is_reported(self, project: Path) -> None:

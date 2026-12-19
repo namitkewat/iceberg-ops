@@ -6,9 +6,9 @@ Schema evolution, diffing, and contract validation for PyIceberg tables.
 Public API
 ----------
 ``SchemaEvolutionHelper``
-    Idempotent column enforcement and renaming with collision handling.
-    Uses Python logging, compensating transactions on step 2 failures,
-    and optional per-call ``SchemaContract`` checks.
+    Idempotent column enforcement and renaming with collision handling,
+    compensating transactions on step 2 failures, and optional per-call
+    ``SchemaContract`` checks.
 
 ``diff_schemas(schema_a, schema_b) -> SchemaDiff``
     Compare two Iceberg schemas by stable field ID and return a
@@ -21,6 +21,14 @@ Public API
 
 ``ColumnSpec``, ``FieldChange``, ``SchemaDiff``, ``SchemaContractViolation``
     Supporting data-classes and exceptions.
+
+``layout_references(field, schema, spec, sort_order) -> list[str]``
+    What in a table's layout (partition spec, sort order, identifier
+    fields) references a column.
+
+``check_type_fits_format_version(table, col_name, field_type)``
+    Raise when a column type needs a newer table format version than
+    the table has.
 """
 
 from __future__ import annotations
@@ -28,12 +36,16 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import pyarrow as pa
 from pyiceberg import types as ice_types
 from pyiceberg.schema import Schema as IcebergSchema
 from pyiceberg.table import Table
+
+if TYPE_CHECKING:
+    from pyiceberg.partitioning import PartitionSpec
+    from pyiceberg.table.sorting import SortOrder
 
 logger = logging.getLogger(__name__)
 
@@ -534,6 +546,14 @@ def _parse_contract_type(type_str: str, column: str) -> ice_types.IcebergType:
         raise ValueError(
             f"Invalid column type {type_str!r} for column {column!r}: {exc}"
         ) from None
+    # PyIceberg matches the start of the string only, so "decimal(10,2) ; x"
+    # would parse as decimal(10,2). Require the whole string to be the type.
+    if isinstance(parsed, ice_types.DecimalType) and not re.fullmatch(
+        r"decimal\(\s*\d+\s*,\s*\d+\s*\)", key
+    ):
+        parsed = None
+    if isinstance(parsed, ice_types.FixedType) and not re.fullmatch(r"fixed\[\s*\d+\s*\]", key):
+        parsed = None
     if isinstance(parsed, ice_types.DecimalType) and not (0 <= parsed.scale <= parsed.precision):
         raise ValueError(
             f"Invalid column type {type_str!r} for column {column!r}: a decimal "
@@ -631,6 +651,93 @@ def _can_promote(a: ice_types.IcebergType, b: ice_types.IcebergType) -> bool:
     return is_allowed_promotion(a, b)
 
 
+def check_type_fits_format_version(
+    table: Table, col_name: str, field_type: ice_types.IcebergType
+) -> None:
+    """
+    Raise if *field_type* needs a newer format version than *table* has.
+
+    PyIceberg 0.12 accepts a format-version-3 type (a nanosecond
+    timestamp, for example) on a version 1 or 2 table, which leaves the
+    table with a schema its format version does not allow. The column
+    helpers call this before they add a column or change its type.
+
+    Parameters
+    ----------
+    table : Table
+        The table the column belongs to.
+    col_name : str
+        Column name, for the error message.
+    field_type : ice_types.IcebergType
+        The type about to be added or enforced.
+
+    Raises
+    ------
+    ValueError
+        If the type (or a field nested in it) needs a higher format
+        version than the table's.
+    """
+    from iceberg_ops.core.types import required_format_version
+
+    needed = required_format_version(field_type)
+    if needed > table.format_version:
+        raise ValueError(
+            f"Column {col_name!r} of type {field_type} needs table format version "
+            f"{needed}; the table is version {table.format_version}."
+        )
+
+
+def layout_references(
+    field: ice_types.NestedField,
+    schema: IcebergSchema,
+    spec: PartitionSpec | None,
+    sort_order: SortOrder | None,
+) -> list[str]:
+    """
+    Describe what in a table's layout references *field* or its children.
+
+    These are the references that must not be left dangling, or moved
+    by accident, when a column is deleted or archived.
+
+    Parameters
+    ----------
+    field : ice_types.NestedField
+        The column to look for. Fields nested in it count too.
+    schema : IcebergSchema
+        The table schema; its identifier fields are checked.
+    spec : PartitionSpec, optional
+        The partition spec to check. Fields with a void transform are
+        ignored: on a format-version-1 table a removed partition field
+        stays in the spec as a void field and no longer uses its source
+        column.
+    sort_order : SortOrder, optional
+        The sort order to check.
+
+    Returns
+    -------
+    list of str
+        One phrase per reference, such as ``"partition field 'day'"``,
+        ``"the sort order"`` or ``"the identifier fields"``. Empty when
+        nothing references the column.
+    """
+    from pyiceberg.schema import index_by_id
+    from pyiceberg.transforms import VoidTransform
+
+    ids = {field.field_id, *index_by_id(field.field_type)}
+    refs: list[str] = []
+    if spec is not None:
+        refs.extend(
+            f"partition field {pf.name!r}"
+            for pf in spec.fields
+            if pf.source_id in ids and not isinstance(pf.transform, VoidTransform)
+        )
+    if sort_order is not None and any(sf.source_id in ids for sf in sort_order.fields):
+        refs.append("the sort order")
+    if ids & set(schema.identifier_field_ids):
+        refs.append("the identifier fields")
+    return refs
+
+
 def _parent_path(name: str) -> str:
     """Return the parent struct path of a dotted *name* (``""`` for top level)."""
     return name.rsplit(".", 1)[0] if "." in name else ""
@@ -642,12 +749,12 @@ class SchemaEvolutionHelper:
 
     Key behaviours
     --------------
-    * Uses Python ``logging`` instead of ``print()``.
     * :meth:`enforce_column` adds a **compensating transaction**. If
       step 2 (add new column) fails after step 1 (rename to legacy)
       has committed, the helper attempts to rename back automatically.
     * :meth:`enforce_rename` uses the same compensating-transaction
-      pattern when it has to archive a colliding column first.
+      pattern when it is asked to archive a colliding column first
+      (``legacy_archival=True``).
     * Both methods accept an optional ``contract`` argument to run a
       :meth:`SchemaContract.enforce` check after the operation
       completes.
@@ -767,55 +874,38 @@ class SchemaEvolutionHelper:
         if desired.
         """
         self.table.refresh()
-        schema = self.table.schema()
+        try:
+            renamed_id = self.table.schema().find_field(new_name).field_id
+        except ValueError:
+            return
 
-        for pf in self.table.spec().fields:
-            try:
-                source_field = schema.find_field(pf.source_id)
-                if source_field.name == new_name:
-                    self._log.warning(
-                        "Column '%s' was renamed to '%s' but is still referenced "
-                        "in the partition spec. The partition spec may need updating.",
-                        old_name,
-                        new_name,
-                    )
-            except ValueError:
-                pass
-
-        sort_order = self.table.sort_order()
-        for sf in sort_order.fields:
-            try:
-                source_field = schema.find_field(sf.source_id)
-                if source_field.name == new_name:
-                    self._log.warning(
-                        "Column '%s' was renamed to '%s' but is still referenced "
-                        "in the sort order. The sort order may need updating.",
-                        old_name,
-                        new_name,
-                    )
-            except ValueError:
-                pass
+        # Compare field ids, not names: a nested column's leaf name can
+        # equal an unrelated top-level name.
+        if any(pf.source_id == renamed_id for pf in self.table.spec().fields):
+            self._log.warning(
+                "Column '%s' was renamed to '%s' but is still referenced "
+                "in the partition spec. The partition spec may need updating.",
+                old_name,
+                new_name,
+            )
+        if any(sf.source_id == renamed_id for sf in self.table.sort_order().fields):
+            self._log.warning(
+                "Column '%s' was renamed to '%s' but is still referenced "
+                "in the sort order. The sort order may need updating.",
+                old_name,
+                new_name,
+            )
 
     def _layout_references(self, field: ice_types.NestedField) -> list[str]:
         """
         Describe what in the table layout references *field* (or its children).
 
         Checks the current partition spec, the sort order and the
-        schema's identifier fields.
+        schema's identifier fields; see :func:`layout_references`.
         """
-        from pyiceberg.schema import index_by_id
-
-        ids = {field.field_id, *index_by_id(field.field_type)}
-        refs = [
-            f"partition field '{pf.name}'"
-            for pf in self.table.spec().fields
-            if pf.source_id in ids
-        ]
-        if any(sf.source_id in ids for sf in self.table.sort_order().fields):
-            refs.append("sort order")
-        if ids & set(self.table.schema().identifier_field_ids):
-            refs.append("identifier fields")
-        return refs
+        return layout_references(
+            field, self.table.schema(), self.table.spec(), self.table.sort_order()
+        )
 
     def get_arrow_schema(self) -> pa.Schema:
         """
@@ -924,8 +1014,12 @@ class SchemaEvolutionHelper:
             in place; evolve their sub-fields with dotted paths.
         ValueError
             If *col_name* is a dotted path and the parent struct does
-            not exist, or archival is requested for a column referenced
-            by the partition spec, sort order or identifier fields.
+            not exist, archival is requested for a column referenced
+            by the partition spec, sort order or identifier fields, a
+            PyArrow *new_type* has no Iceberg equivalent, or *new_type*
+            needs a newer format version than the table has (a
+            nanosecond timestamp on a version 2 table, for example).
+            The table is left untouched.
         SchemaContractViolation
             If *contract* is given and the table does not conform.
         RuntimeError
@@ -938,6 +1032,7 @@ class SchemaEvolutionHelper:
             new_type = arrow_type_to_iceberg(new_type)
 
         self.table.refresh()
+        check_type_fits_format_version(self.table, col_name, new_type)
         self._validate_parent_exists(col_name)
 
         if not self._field_exists(col_name):
@@ -1070,6 +1165,8 @@ class SchemaEvolutionHelper:
         new_name: str,
         doc: str | None = None,
         contract: SchemaContract | None = None,
+        *,
+        legacy_archival: bool = False,
     ) -> None:
         """
         Rename *old_name* → *new_name* idempotently.
@@ -1092,20 +1189,26 @@ class SchemaEvolutionHelper:
         +----------------------------+--------------------------------------+
         | Only *old_name* exists     | Simple rename.                       |
         +----------------------------+--------------------------------------+
-        | Both exist (collision)     | Archive *new_name* → ``__legacy_N``, |
-        |                            | then rename *old_name* → *new_name*. |
-        |                            | If the rename fails, the archive is  |
+        | Both exist (collision)     | ``ValueError``; the table is left    |
+        |                            | untouched. With                      |
+        |                            | ``legacy_archival=True``: archive    |
+        |                            | *new_name* → ``__legacy_N``, then    |
+        |                            | rename *old_name* → *new_name*. If   |
+        |                            | the rename fails, the archive is     |
         |                            | renamed back (compensating           |
         |                            | transaction).                        |
         +----------------------------+--------------------------------------+
 
-        On a collision the archived column keeps its field id and data,
-        is made optional (so writers no longer have to supply it) and
-        gets an ``[ARCHIVED]`` doc, as with
-        :meth:`enforce_column` archival. A blocking *new_name* that the
-        current partition spec, the sort order or the identifier fields
-        reference is never archived, because those references would
-        silently move to the legacy column.
+        A collision means the table already has a live column called
+        *new_name*, so by default the rename is refused rather than
+        moving that column out of the way. With ``legacy_archival=True``
+        the archived column keeps its field id and data, is made
+        optional (so writers no longer have to supply it) and gets an
+        ``[ARCHIVED]`` doc, as with :meth:`enforce_column` archival. A
+        blocking *new_name* that the current partition spec, the sort
+        order or the identifier fields reference is never archived,
+        because those references would silently move to the legacy
+        column.
 
         Parameters
         ----------
@@ -1116,15 +1219,20 @@ class SchemaEvolutionHelper:
             Desired column name. Use dotted paths for nested struct
             fields.
         doc : str, optional
-            Documentation string to attach to the renamed column.
+            Documentation string to attach to the renamed column. An
+            empty string clears the doc.
         contract : SchemaContract, optional
             Post-operation contract check.
+        legacy_archival : bool, optional
+            Opt-in to archiving an existing *new_name* column when both
+            names exist. Default ``False``: the collision raises.
 
         Raises
         ------
         ValueError
             If the names do not share a parent struct, the parent
-            struct of a dotted *old_name* does not exist, or a colliding
+            struct of a dotted *old_name* does not exist, both columns
+            exist and ``legacy_archival`` is ``False``, or a colliding
             *new_name* is referenced by the partition spec, sort order
             or identifier fields. The table is left untouched.
         RuntimeError
@@ -1162,7 +1270,7 @@ class SchemaEvolutionHelper:
             return
 
         if not old_exists and new_exists:
-            if doc:
+            if doc is not None:
                 with self.table.update_schema() as upd:
                     upd.update_column(new_name, doc=doc)
             self._log.info("'%s' already exists (rename idempotent).", new_name)
@@ -1179,6 +1287,13 @@ class SchemaEvolutionHelper:
             legacy_leaf = f"{new_leaf}__legacy_{version}"
             parent_path = _parent_path(new_name)
             legacy_full = f"{parent_path}.{legacy_leaf}" if parent_path else legacy_leaf
+            if not legacy_archival:
+                raise ValueError(
+                    f"Cannot rename '{old_name}' to '{new_name}': the table already has "
+                    f"a column '{new_name}'. Drop or rename that column in an earlier "
+                    f"step, or pass legacy_archival=True to archive it as "
+                    f"'{legacy_full}' first."
+                )
             refs = self._layout_references(blocking)
             if refs:
                 raise ValueError(
@@ -1242,7 +1357,7 @@ class SchemaEvolutionHelper:
                 ) from rollback_err
             raise
 
-        if doc:
+        if doc is not None:
             with self.table.update_schema() as upd:
                 upd.update_column(new_name, doc=doc)
 

@@ -15,6 +15,7 @@ from iceberg_ops.scaffolding import (
     _slugify,
     create_revision,
     init_project,
+    namespace_subdir,
 )
 
 
@@ -95,6 +96,59 @@ class TestCreateRevision:
         assert module.Migration.version == "0001"
         assert module.Migration.description == "create users"
         assert module.__doc__ == "Migration 0001 - create users."
+
+    def test_revision_and_config_are_written_with_lf(self, tmp_path: Path) -> None:
+        """The same bytes on every platform (Windows would otherwise write CRLF)."""
+        init_project(tmp_path)
+        path = create_revision(message="create users", migrations_dir=tmp_path / "migrations")
+        carriage_return = bytes([13])
+        for written in (Path(path), tmp_path / "iceberg-ops.yaml"):
+            data = written.read_bytes()
+            assert data and carriage_return not in data, written.name
+
+    def test_namespace_subdirectory_is_used_when_it_exists(self, tmp_path: Path) -> None:
+        d = tmp_path / "migrations"
+        (d / "sales").mkdir(parents=True)
+        path = create_revision(message="x", migrations_dir=d, namespace="sales")
+        assert Path(path).parent == (d / "sales").resolve()
+        # No directory for this namespace: the flat directory is used.
+        path = create_revision(message="y", migrations_dir=d, namespace="finance")
+        assert Path(path).parent == d.resolve()
+
+    @pytest.mark.parametrize("namespace", ["..", "../outside", "sales/../../outside"])
+    def test_namespace_never_writes_outside_the_migrations_dir(
+        self, tmp_path: Path, namespace: str
+    ) -> None:
+        d = tmp_path / "migrations"
+        (d / "sales").mkdir(parents=True)
+        (tmp_path / "outside").mkdir()
+        path = create_revision(message="x", migrations_dir=d, namespace=namespace)
+        assert Path(path).parent == d.resolve()
+        assert list((tmp_path / "outside").iterdir()) == []
+
+
+class TestNamespaceSubdir:
+    def test_existing_directory(self, tmp_path: Path) -> None:
+        (tmp_path / "sales").mkdir()
+        assert namespace_subdir(tmp_path, "sales") == tmp_path / "sales"
+        assert namespace_subdir(str(tmp_path), "sales") == tmp_path / "sales"
+
+    def test_dotted_namespace_is_one_directory_name(self, tmp_path: Path) -> None:
+        (tmp_path / "sales.eu").mkdir()
+        assert namespace_subdir(tmp_path, "sales.eu") == tmp_path / "sales.eu"
+
+    @pytest.mark.parametrize("namespace", [None, "", "missing"])
+    def test_no_subdirectory(self, tmp_path: Path, namespace: str | None) -> None:
+        assert namespace_subdir(tmp_path, namespace) is None
+
+    @pytest.mark.parametrize("namespace", [".", "..", "a/b", "../a", "C:", "a:b"])
+    def test_unsafe_names_never_select_a_directory(self, tmp_path: Path, namespace: str) -> None:
+        (tmp_path / "a" / "b").mkdir(parents=True)
+        assert namespace_subdir(tmp_path / "a", namespace) is None
+
+    def test_backslash_is_a_separator_on_every_platform(self, tmp_path: Path) -> None:
+        (tmp_path / "a" / "b").mkdir(parents=True)
+        assert namespace_subdir(tmp_path, "a" + chr(92) + "b") is None
 
     @pytest.mark.parametrize("message", _TRICKY_MESSAGES)
     def test_description_escaped(self, tmp_path: Path, message: str) -> None:

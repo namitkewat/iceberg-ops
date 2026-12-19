@@ -90,7 +90,7 @@ such as ``"true"`` or ``1`` skips the policy.
      - Runs ``expire_snapshots``. See the content keys below.
    * - ``system.metadata-compaction``
      - Skipped: manifest rewrite is not implemented, and iceberg-ops
-       no longer runs a data-file rewrite for this type.
+       does not run a data-file rewrite in its place.
    * - ``system.data-compaction``
      - Skipped: not executed from policies in this release
        (compaction supports ``file://`` tables only).

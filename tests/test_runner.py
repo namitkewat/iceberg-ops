@@ -73,6 +73,67 @@ class TestDiscover:
         assert {m.version for m in runner._discover()} == {"0001"}
 
 
+class TestNamespaceDirectories:
+    """Which directory a namespace's migrations are read from."""
+
+    def test_namespace_subdirectory_wins_over_flat_files(self, sqlite_catalog, tmp_path) -> None:
+        d = tmp_path / "migrations"
+        _write_noop(d, "0001", name="flat")
+        _write_noop(d / "sales", "0001", name="sales_only")
+        _write_noop(d / "sales", "0002", name="sales_two")
+        sales = MigrationRunner(sqlite_catalog, namespace="sales", migrations_dir=str(d))
+        assert [m.description for m in sales._discover()] == ["sales_only", "sales_two"]
+        # A namespace without a directory of its own gets the flat files.
+        other = MigrationRunner(sqlite_catalog, namespace="finance", migrations_dir=str(d))
+        assert [m.description for m in other._discover()] == ["flat"]
+
+    @pytest.mark.parametrize("namespace", ["../outside", "..", "sub/../../outside"])
+    def test_namespace_cannot_select_a_directory_outside(
+        self, sqlite_catalog, tmp_path, namespace: str
+    ) -> None:
+        """A namespace is a directory name, never a path."""
+        d = tmp_path / "migrations"
+        d.mkdir()
+        (d / "sub").mkdir()
+        _write_noop(tmp_path / "outside", "0001", name="must_not_load")
+        _write_noop(tmp_path, "0001", name="must_not_load_either")
+        runner = MigrationRunner(sqlite_catalog, namespace=namespace, migrations_dir=str(d))
+        assert runner._discover() == []
+
+    def test_absolute_path_namespace_is_not_used_as_a_directory(
+        self, sqlite_catalog, tmp_path
+    ) -> None:
+        d = tmp_path / "migrations"
+        d.mkdir()
+        outside = tmp_path / "outside"
+        _write_noop(outside, "0001", name="must_not_load")
+        runner = MigrationRunner(sqlite_catalog, namespace=str(outside), migrations_dir=str(d))
+        assert runner._discover() == []
+
+    def test_mistyped_namespace_in_a_per_namespace_layout_is_an_error(
+        self, sqlite_catalog, tmp_path
+    ) -> None:
+        """Without this, a typo reported "up to date" and applied nothing."""
+        d = tmp_path / "migrations"
+        _write_noop(d / "sales", "0001")
+        _write_noop(d / "finance", "0001")
+        (d / "__pycache__").mkdir()
+        runner = MigrationRunner(sqlite_catalog, namespace="sale", migrations_dir=str(d))
+        with pytest.raises(FileNotFoundError, match="No migrations for namespace 'sale'") as exc:
+            runner.migrate()
+        assert "Namespace directories found: finance, sales." in str(exc.value)
+        # Nothing was written: not even the history table.
+        assert not sqlite_catalog.namespace_exists(DEFAULT_META_NAMESPACE)
+
+    def test_empty_flat_directory_is_still_not_an_error(self, sqlite_catalog, tmp_path) -> None:
+        d = tmp_path / "migrations"
+        d.mkdir()
+        (d / "notes").mkdir()
+        (d / "notes" / "readme.txt").write_text("not a migration")
+        runner = MigrationRunner(sqlite_catalog, namespace="ns", migrations_dir=str(d))
+        assert runner._discover() == []
+
+
 class TestMigrate:
     def test_applies_all_pending(self, sqlite_catalog) -> None:
         runner = MigrationRunner(

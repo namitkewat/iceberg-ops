@@ -116,7 +116,10 @@ Rules for migration files:
   after creating. `add_column` and `enforce_column` take a PyIceberg type
   (`from pyiceberg.types import StringType`, then `StringType()`) or a
   primitive PyArrow type such as `pa.string()`; nested types (struct,
-  list, map) must be PyIceberg types.
+  list, map) must be PyIceberg types. For time columns use
+  `pa.date32()`, `pa.time64("us")` and `pa.timestamp("us")` (add
+  `tz="UTC"` for timestamptz): `date64`, `time32`, non-UTC time zones
+  and, on a format-version-2 table, nanosecond timestamps are refused.
 - `downgrade()` must undo `upgrade()` exactly, or raise
   `NotImplementedError` when it cannot. Never leave it as a silent no-op.
 
@@ -128,8 +131,9 @@ Rules for migration files:
 | `drop_table_if_exists(name)` | Drop the table if present |
 | `add_column(name, column, iceberg_type, doc=None)` | Add a column; raises if it already exists |
 | `enforce_column(name, column, iceberg_type, doc=None, legacy_archival=False)` | Idempotent: adds the column, or updates it in place to a compatible type; an incompatible type raises unless `legacy_archival=True`, which archives the old column as `<column>__legacy_N` and adds a fresh one |
-| `enforce_rename(name, old, new)` | Idempotent rename; no-op if already renamed |
-| `delete_column(name, column)` | Metadata-only drop; re-adding the name later creates a new, empty column |
+| `enforce_rename(name, old, new, legacy_archival=False)` | Idempotent rename; no-op if already renamed. If both columns exist it raises, unless `legacy_archival=True`, which archives the existing `new` as `<new>__legacy_N` first |
+| `delete_column(name, column)` | Metadata-only drop; raises if the column is missing; re-adding the name later creates a new, empty column |
+| `delete_column_if_exists(name, column)` | Idempotent drop: a column that is already gone is skipped. Prefer it in `upgrade()` |
 | `update_partition_spec(name, add_fields=[(column, transform, partition_name)], remove_fields=[partition_name])` | Evolve partitioning; transforms come from `pyiceberg.transforms`, e.g. `DayTransform()` |
 | `replace_sort_order(name, sort_fields=[(column, "asc" or "desc")])` | Replace the sort order; empty clears it |
 | `set_table_properties(name, {key: value})` / `unset_table_properties(name, [key])` | Change table properties in one commit |

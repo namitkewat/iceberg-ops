@@ -364,7 +364,7 @@ def upsert_streaming(
     logger.info(
         "upsert_streaming: %d rows applied to '%s' over chunks of >= %d rows",
         total_rows,
-        table.name(),
+        ".".join(table.name()),
         batch_rows,
     )
     return total_rows
@@ -379,23 +379,25 @@ def rollback_to_snapshot(table: Table, snapshot_id: int) -> None:
     """
     Roll back *table* to the state it was in at *snapshot_id*.
 
-    Creates a new snapshot that points to the data files of the target
-    historical snapshot. All snapshots created *after* the rollback point
-    remain in the metadata log (for audit) but are no longer the current
-    state.
+    Moves the ``main`` branch back to that snapshot; no new snapshot is
+    created. Snapshots written after the rollback point stay in the
+    table metadata (for audit, and until they are expired) but are no
+    longer part of the current state.
 
     Parameters
     ----------
     table : Table
         The Iceberg table to roll back.
     snapshot_id : int
-        The snapshot ID to restore. Obtain valid IDs via
-        :func:`get_snapshots`.
+        The snapshot ID to restore: an ancestor of the current snapshot.
+        Obtain valid IDs via :func:`get_snapshots`.
 
     Raises
     ------
     ValueError
-        If *snapshot_id* does not exist in this table's snapshot history.
+        If *snapshot_id* does not exist in this table's snapshots, or
+        (raised by PyIceberg) is not an ancestor of the current
+        snapshot.
 
     Example
     -------
@@ -408,14 +410,14 @@ def rollback_to_snapshot(table: Table, snapshot_id: int) -> None:
     valid_ids = {s.snapshot_id for s in table.metadata.snapshots}
     if snapshot_id not in valid_ids:
         raise ValueError(
-            f"Snapshot {snapshot_id} not found in table '{table.name()}'. "
+            f"Snapshot {snapshot_id} not found in table '{'.'.join(table.name())}'. "
             f"Valid IDs: {sorted(valid_ids)}"
         )
 
     with table.manage_snapshots() as mgr:
         mgr.rollback_to_snapshot(snapshot_id)
 
-    logger.info("Rolled back table '%s' to snapshot %d.", table.name(), snapshot_id)
+    logger.info("Rolled back table '%s' to snapshot %d.", ".".join(table.name()), snapshot_id)
 
 
 def get_snapshots(table: Table) -> list[dict[str, Any]]:
