@@ -314,8 +314,8 @@ class TestArrowTarget:
         source = (project / "migrations" / "0002_add_email.py").read_text(encoding="utf-8")
         assert "ctx.enforce_column(target_table, 'email'" in source
 
-    def test_uncompared_nested_column_is_named(self, project: Path) -> None:
-        """A changed struct in a pa.Schema target is not diffed; say so instead of 'no differences'."""
+    def test_changed_struct_in_arrow_target_is_diffed(self, project: Path) -> None:
+        """A field added to a struct in a pa.Schema target becomes a nested add."""
         _seed(
             project,
             ("id", "pa.int64()", False),
@@ -338,9 +338,13 @@ class TestArrowTarget:
         finally:
             sys.modules.pop(module_name, None)
         assert result.exit_code == 0, result.output
-        assert "with 0 operation(s)" in result.stdout
-        assert "No schema differences" not in result.output
-        assert "nested column(s) addr were not compared" in result.stderr
+        assert "with 1 operation(s)" in result.stdout
+        assert "were not compared" not in result.output
+        source = (project / "migrations" / "0002_addr_zip.py").read_text(encoding="utf-8")
+        assert "ctx.enforce_column(target_table, 'addr.zip', ice_types.StringType())" in source
+        assert "ctx.delete_column_if_exists(target_table, 'addr.zip')" in source
+        assert _cli("migrate").exit_code == 0
+        assert _cli("rollback").exit_code == 0
 
 
 class TestTableAwareChecks:

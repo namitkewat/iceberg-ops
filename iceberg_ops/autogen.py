@@ -60,15 +60,22 @@ Scope
   written as a Python literal (``repr``), so a generated file always
   compiles and cannot run code smuggled in through a column name or a
   ``-m`` message.
-- Schema column ops handle primitive Iceberg types. A type change runs
-  only when it is an Iceberg type promotion (``int -> long``,
-  ``float -> double``, decimal precision widening at the same scale);
-  any other type change is still emitted, as a step that makes the
-  generated ``upgrade()`` raise.
-- Column names containing a dot are refused: the ``MigrationContext``
-  helpers read a dot as a nested struct path.
-- Steps that cannot run as generated (incompatible type changes, nested
-  types, dropping a column the partition spec, sort order or identifier
+- A type change runs only when it is an Iceberg type promotion
+  (``int -> long``, ``float -> double``, decimal precision widening at
+  the same scale); any other type change is still emitted, as a step
+  that makes the generated ``upgrade()`` raise.
+- Struct, list and map columns are compared field by field: a field
+  added to, removed from, renamed in or widened inside a struct (also a
+  struct that is a list's element or a map's value), and a widened or
+  made-optional list element or map value, each become a step on the
+  field's dotted path (``address.zip``, ``items.element.sku``,
+  ``counts.value``). A column that turns into another kind of type, or
+  a map whose key changes, cannot be evolved in place: it is one type
+  change that makes ``upgrade()`` raise.
+- Column and field names containing a dot are refused: the
+  ``MigrationContext`` helpers read a dot as a nested struct path.
+- Steps that cannot run as generated (incompatible type changes,
+  dropping a column the partition spec, sort order or identifier
   fields reference) or cannot be reversed (column drops, type widening,
   partition-field removal, replacing a sort order that was not
   recorded, property removal with an unknown old value) make the affected ``upgrade`` / ``downgrade``
@@ -297,6 +304,251 @@ def _field_to_source(f: ice_types.NestedField) -> str | None:
     )
 
 
+# Path components that name the element of a list and the key and value
+# of a map, as PyIceberg's schema updates and the MigrationContext
+# helpers spell them ("tags.element", "counts.value").
+_ELEMENT, _KEY, _VALUE = "element", "key", "value"
+
+
+def _arrow_doc(f: pa.Field) -> str | None:
+    """The ``b"doc"`` field metadata of an Arrow field, if any."""
+    if f.metadata and b"doc" in f.metadata:
+        return str(f.metadata[b"doc"].decode("utf-8"))
+    return None
+
+
+def _arrow_to_iceberg(t: pa.DataType) -> ice_types.IcebergType:
+    """Map any Arrow type, nested ones included, to an Iceberg type.
+
+    Primitive types go through
+    :func:`iceberg_ops.core.types.arrow_type_to_iceberg`. A struct
+    becomes a struct with one field per Arrow field (``required`` is the
+    inverse of ``nullable``, the doc comes from the ``b"doc"`` field
+    metadata), any Arrow list type becomes a list and a map becomes a
+    map. Every field id is the placeholder ``0``: the caller aligns the
+    result with the table's ids (see :class:`_Aligner`).
+
+    Raises
+    ------
+    ValueError
+        If a type, at any depth, has no Iceberg equivalent.
+    """
+    if pa.types.is_struct(t):
+        return ice_types.StructType(
+            *(
+                ice_types.NestedField(
+                    field_id=0,
+                    name=f.name,
+                    field_type=_arrow_to_iceberg(f.type),
+                    required=not f.nullable,
+                    doc=_arrow_doc(f),
+                )
+                for f in t
+            )
+        )
+    if pa.types.is_map(t):
+        return ice_types.MapType(
+            key_id=0,
+            key_type=_arrow_to_iceberg(t.key_type),
+            value_id=0,
+            value_type=_arrow_to_iceberg(t.item_type),
+            value_required=not t.item_field.nullable,
+        )
+    if (
+        pa.types.is_list(t)
+        or pa.types.is_large_list(t)
+        or pa.types.is_fixed_size_list(t)
+        or pa.types.is_list_view(t)
+        or pa.types.is_large_list_view(t)
+    ):
+        return ice_types.ListType(
+            element_id=0,
+            element_type=_arrow_to_iceberg(t.value_type),
+            element_required=not t.value_field.nullable,
+        )
+    return arrow_type_to_iceberg(t)
+
+
+def _split_rename_hints(
+    hints: dict[str, str], current: IcebergSchema
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Split rename hints into top-level ones and ones for nested fields.
+
+    A hint is nested when its old name contains a dot and is not itself
+    a top-level column name (``"address.zip"``).
+
+    Returns
+    -------
+    (top_level, nested) : tuple of dict
+        Both ``{old: new}``.
+    """
+    top_names = {f.name for f in current.fields}
+    top = {old: new for old, new in hints.items() if "." not in old or old in top_names}
+    return top, {old: new for old, new in hints.items() if old not in top}
+
+
+class _Aligner:
+    """Give a name-based target type the table's field ids, at every depth.
+
+    A ``pa.Schema`` or :class:`SchemaContract` target names its fields
+    but does not know their ids. :meth:`align` rebuilds a target type
+    with the id of the same-named field of the table's type (or of the
+    field a nested rename hint points at), so the diff can match fields
+    by id. Fields the table does not have get fresh ids above the
+    table's highest one.
+
+    Parameters
+    ----------
+    current : IcebergSchema
+        The table's schema.
+    nested_hints : dict of str to str
+        ``{old_path: new_path}`` rename hints for nested fields, as
+        dotted paths (``{"address.zip": "address.postcode"}``).
+    """
+
+    def __init__(self, current: IcebergSchema, nested_hints: dict[str, str]) -> None:
+        self._next_id = current.highest_field_id + 1
+        self._sources = {
+            tuple(new.split(".")): tuple(old.split(".")) for old, new in nested_hints.items()
+        }
+        self._used: set[tuple[str, ...]] = set()
+
+    def fresh_id(self) -> int:
+        """Return an id no field of the table or the target has yet."""
+        fid = self._next_id
+        self._next_id += 1
+        return fid
+
+    def _level_hints(self, cur_path: tuple[str, ...], tgt_path: tuple[str, ...]) -> dict[str, str]:
+        """The ``{old_leaf: new_leaf}`` hints for the struct at *tgt_path*."""
+        level: dict[str, str] = {}
+        for new, old in self._sources.items():
+            if new[:-1] != tgt_path:
+                continue
+            if old[:-1] != cur_path:
+                raise ValueError(
+                    f"rename hint {'.'.join(old)!r} -> {'.'.join(new)!r}: a nested field "
+                    "can only be renamed inside its own struct."
+                )
+            level[old[-1]] = new[-1]
+            self._used.add(new)
+        return level
+
+    def align(
+        self,
+        target: ice_types.IcebergType,
+        current: ice_types.IcebergType | None,
+        cur_path: tuple[str, ...],
+        tgt_path: tuple[str, ...],
+    ) -> ice_types.IcebergType:
+        """
+        Return *target* with the field ids of *current* where names match.
+
+        Parameters
+        ----------
+        target : pyiceberg.types.IcebergType
+            The target type; its own field ids are ignored.
+        current : pyiceberg.types.IcebergType or None
+            The table's type at the same place; ``None`` for a field
+            the table does not have.
+        cur_path, tgt_path : tuple of str
+            Where the type sits in the table and in the target (the two
+            differ under a renamed column).
+
+        Returns
+        -------
+        pyiceberg.types.IcebergType
+            The aligned type.
+
+        Raises
+        ------
+        ValueError
+            If a nested rename hint is inconsistent with the two types.
+        """
+        if isinstance(target, ice_types.StructType):
+            cur_fields: dict[str, ice_types.NestedField] = {}
+            source_of: dict[str, str] = {}
+            if isinstance(current, ice_types.StructType):
+                cur_fields = {f.name: f for f in current.fields}
+                level = self._level_hints(cur_path, tgt_path)
+                if level:
+                    _validate_rename_hints(
+                        level,
+                        cur_fields,
+                        (f.name for f in target.fields),
+                        within=".".join(tgt_path),
+                    )
+                source_of = {new: old for old, new in level.items()}
+            fields = []
+            for tf in target.fields:
+                cf = cur_fields.get(source_of.get(tf.name, tf.name))
+                fields.append(
+                    ice_types.NestedField(
+                        field_id=cf.field_id if cf is not None else self.fresh_id(),
+                        name=tf.name,
+                        field_type=self.align(
+                            tf.field_type,
+                            cf.field_type if cf is not None else None,
+                            (*cur_path, cf.name) if cf is not None else (),
+                            (*tgt_path, tf.name),
+                        ),
+                        required=tf.required,
+                        doc=tf.doc,
+                    )
+                )
+            return ice_types.StructType(*fields)
+        if isinstance(target, ice_types.ListType):
+            cur_list = current if isinstance(current, ice_types.ListType) else None
+            return ice_types.ListType(
+                element_id=cur_list.element_id if cur_list is not None else self.fresh_id(),
+                element_type=self.align(
+                    target.element_type,
+                    cur_list.element_type if cur_list is not None else None,
+                    (*cur_path, _ELEMENT),
+                    (*tgt_path, _ELEMENT),
+                ),
+                element_required=target.element_required,
+            )
+        if isinstance(target, ice_types.MapType):
+            cur_map = current if isinstance(current, ice_types.MapType) else None
+            return ice_types.MapType(
+                key_id=cur_map.key_id if cur_map is not None else self.fresh_id(),
+                key_type=self.align(
+                    target.key_type,
+                    cur_map.key_type if cur_map is not None else None,
+                    (*cur_path, _KEY),
+                    (*tgt_path, _KEY),
+                ),
+                value_id=cur_map.value_id if cur_map is not None else self.fresh_id(),
+                value_type=self.align(
+                    target.value_type,
+                    cur_map.value_type if cur_map is not None else None,
+                    (*cur_path, _VALUE),
+                    (*tgt_path, _VALUE),
+                ),
+                value_required=target.value_required,
+            )
+        return target
+
+    def check_all_used(self) -> None:
+        """
+        Refuse nested rename hints that matched nothing.
+
+        Raises
+        ------
+        ValueError
+            If a hint's new path is not a struct field of the target
+            inside a column the table already has.
+        """
+        for new, old in self._sources.items():
+            if new not in self._used:
+                raise ValueError(
+                    f"rename hint {'.'.join(old)!r} -> {'.'.join(new)!r}: "
+                    f"{'.'.join(new)!r} is not a struct field of the target schema inside "
+                    "a column the table already has."
+                )
+
+
 def _align_target_to_current(
     target_fields: list[tuple[str, ice_types.IcebergType, str | None, bool]],
     current: IcebergSchema,
@@ -307,74 +559,41 @@ def _align_target_to_current(
 
     Each entry of ``target_fields`` is ``(name, type, doc, required)``.
     The aligned schema has the same column order as ``target_fields``;
-    field-IDs are taken from ``current`` for matching names, fresh IDs
-    are issued for genuinely new columns.
+    field-IDs are taken from ``current`` for matching names, at every
+    depth of a nested type, and fresh IDs are issued for genuinely new
+    columns and nested fields.
 
     Rename mechanics: a hint ``{"old_name": "new_name"}`` makes the
     target's ``new_name`` field carry ``current["old_name"].field_id``,
     so :func:`~iceberg_ops.core.schema.diff_schemas` recognises the
-    pair as a rename rather than drop+add.
+    pair as a rename rather than drop+add. A dotted hint
+    (``{"address.zip": "address.postcode"}``) does the same for a field
+    inside a struct.
     """
     current_by_name = {f.name: f for f in current.fields}
-    rev_hints = {new: old for old, new in rename_hints.items()}
-    next_id = max((f.field_id for f in current.fields), default=0) + 1
+    top_hints, nested_hints = _split_rename_hints(rename_hints, current)
+    rev_hints = {new: old for old, new in top_hints.items()}
+    aligner = _Aligner(current, nested_hints)
 
     nested: list[ice_types.NestedField] = []
     for name, ice_type, doc, required in target_fields:
-        if name in rev_hints and rev_hints[name] in current_by_name:
-            fid = current_by_name[rev_hints[name]].field_id
-        elif name in current_by_name:
-            fid = current_by_name[name].field_id
-        else:
-            fid = next_id
-            next_id += 1
+        existing = current_by_name.get(rev_hints.get(name, name))
         nested.append(
             ice_types.NestedField(
-                field_id=fid,
+                field_id=existing.field_id if existing is not None else aligner.fresh_id(),
                 name=name,
-                field_type=ice_type,
+                field_type=aligner.align(
+                    ice_type,
+                    existing.field_type if existing is not None else None,
+                    (existing.name,) if existing is not None else (),
+                    (name,),
+                ),
                 required=required,
                 doc=doc,
             )
         )
+    aligner.check_all_used()
     return IcebergSchema(*nested)
-
-
-def _arrow_field_to_iceberg_type(
-    f: pa.Field,
-    current: IcebergSchema,
-    rename_hints: dict[str, str],
-) -> ice_types.IcebergType:
-    """Map one target :class:`pa.Field` to its Iceberg type.
-
-    Primitive fields go through
-    :func:`iceberg_ops.core.types.arrow_type_to_iceberg`. A nested field
-    (list / struct / map) whose column (or rename-hint source) already
-    exists as a nested column reuses the current type: it is treated as
-    unchanged and a warning says it was not compared. A nested field
-    for a new column, or one replacing a primitive column, raises.
-    """
-    if not pa.types.is_nested(f.type):
-        return arrow_type_to_iceberg(f.type)
-    source = {new: old for old, new in rename_hints.items()}.get(f.name, f.name)
-    current_by_name = {cf.name: cf for cf in current.fields}
-    existing = current_by_name.get(source)
-    if existing is not None and not isinstance(existing.field_type, ice_types.PrimitiveType):
-        logger.warning(
-            "Nested column %r in the pa.Schema target was not compared; "
-            "it is treated as unchanged.",
-            f.name,
-        )
-        return existing.field_type
-    if existing is not None:
-        raise ValueError(
-            f"Column {f.name!r} changes to a nested type in the pa.Schema target; "
-            "autogenerate cannot render this, use a hand-written migration."
-        )
-    raise ValueError(
-        f"Nested column {f.name!r} in a pa.Schema target cannot be added by "
-        "autogenerate; use a hand-written migration or an IcebergSchema target."
-    )
 
 
 def _normalise_target(
@@ -389,14 +608,14 @@ def _normalise_target(
       table's own; :func:`schema_diff_to_ops` rejects the renames that
       mismatched IDs most often produce.
     - :class:`pa.Schema`: each field's type is mapped via
-      :func:`_arrow_field_to_iceberg_type`; ``required`` is the inverse
-      of Arrow's ``nullable`` flag; ``doc`` is taken from Arrow's field
-      metadata under the ``b"doc"`` key when present.
+      :func:`_arrow_to_iceberg`, nested types included; ``required`` is
+      the inverse of Arrow's ``nullable`` flag; ``doc`` is taken from
+      Arrow's field metadata under the ``b"doc"`` key when present.
     - :class:`SchemaContract`: ``ColumnSpec`` already carries
-      everything; we just translate to the tuple form. A nested column
-      type that is equivalent to the table's (same names, types and
-      nullability, whatever its field ids and nested docs) counts as
-      unchanged, as it does in :meth:`SchemaContract.validate`.
+      everything; we just translate to the tuple form.
+
+    For the last two, field ids come from the table by name, at every
+    depth (the ids inside a nested contract type are placeholders).
     """
     if isinstance(target, IcebergSchema):
         return target
@@ -404,33 +623,10 @@ def _normalise_target(
     fields: list[tuple[str, ice_types.IcebergType, str | None, bool]] = []
     if isinstance(target, pa.Schema):
         for f in target:
-            doc = None
-            if f.metadata and b"doc" in f.metadata:
-                doc = f.metadata[b"doc"].decode("utf-8")
-            fields.append(
-                (
-                    f.name,
-                    _arrow_field_to_iceberg_type(f, current, rename_hints),
-                    doc,
-                    not f.nullable,
-                )
-            )
+            fields.append((f.name, _arrow_to_iceberg(f.type), _arrow_doc(f), not f.nullable))
     elif isinstance(target, SchemaContract):
-        source_of = {new: old for old, new in rename_hints.items()}
-        current_by_name = {cf.name: cf for cf in current.fields}
         for col in target.columns:
-            col_type = col.type
-            existing = current_by_name.get(source_of.get(col.name, col.name))
-            if (
-                existing is not None
-                and not col_type.is_primitive
-                and _types_equivalent(existing.field_type, col_type)
-            ):
-                # The field ids inside a nested contract type are
-                # placeholders. When the type describes the column as it
-                # is, keep the table's own type so the diff sees no change.
-                col_type = existing.field_type
-            fields.append((col.name, col_type, col.doc, col.required))
+            fields.append((col.name, col.type, col.doc, col.required))
     else:
         raise TypeError(
             f"Unsupported target type {type(target).__name__}: "
@@ -460,6 +656,7 @@ def _validate_rename_hints(
     target_names: Iterable[str],
     *,
     source: str = "rename hint",
+    within: str | None = None,
 ) -> None:
     """Reject renames that would silently lose or corrupt columns.
 
@@ -473,6 +670,9 @@ def _validate_rename_hints(
         Top-level column names of the current and the target schema.
     source : str, optional
         How the renames were obtained; starts each error message.
+    within : str, optional
+        Dotted path of the struct the names are fields of; ``None``
+        (default) for top-level columns. Used in the error messages.
 
     Raises
     ------
@@ -483,20 +683,28 @@ def _validate_rename_hints(
         renames need two migrations), or two renames share a new name.
     """
     current_set, target_set = set(current_names), set(target_names)
+    if within is None:
+        cur_kind, cur_place = "a column of the current table", "the current table"
+        tgt_kind, tgt_place = "a column of the target schema", "the target schema"
+    else:
+        cur_kind = f"a field of {within!r} in the current table"
+        cur_place = f"{within!r} in the current table"
+        tgt_kind = f"a field of {within!r} in the target schema"
+        tgt_place = f"{within!r} in the target schema"
     claimed: dict[str, str] = {}
     for old, new in hints.items():
         label = f"{source} {old!r} -> {new!r}"
         if old not in current_set:
-            raise ValueError(f"{label}: {old!r} is not a column of the current table.")
+            raise ValueError(f"{label}: {old!r} is not {cur_kind}.")
         if new not in target_set:
-            raise ValueError(f"{label}: {new!r} is not a column of the target schema.")
+            raise ValueError(f"{label}: {new!r} is not {tgt_kind}.")
         if old in target_set:
             raise ValueError(
-                f"{label}: {old!r} is still in the target schema, so it is not being renamed."
+                f"{label}: {old!r} is still in {tgt_place}, so it is not being renamed."
             )
         if new in current_set:
             raise ValueError(
-                f"{label}: {new!r} already exists in the current table; swaps and "
+                f"{label}: {new!r} already exists in {cur_place}; swaps and "
                 "chained renames have to be done in two migrations."
             )
         if new in claimed:
@@ -526,32 +734,6 @@ def _unlisted_columns_kept(
         return []
     listed = set(_target_names(target)) | set(rename_hints or {})
     return [f.name for f in current.fields if f.name not in listed]
-
-
-def _uncompared_nested_columns(
-    current: IcebergSchema,
-    target: pa.Schema | IcebergSchema | SchemaContract,
-    rename_hints: dict[str, str] | None = None,
-) -> list[str]:
-    """Nested columns of a :class:`pa.Schema` target that are not compared.
-
-    A nested (struct / list / map) target field whose column, or
-    rename-hint source, already exists as a nested column is treated
-    as unchanged (see :func:`_arrow_field_to_iceberg_type`). Returns the
-    target names of those columns; ``[]`` for any other target type.
-    """
-    if not isinstance(target, pa.Schema):
-        return []
-    sources = {new: old for old, new in (rename_hints or {}).items()}
-    current_by_name = {f.name: f for f in current.fields}
-    skipped: list[str] = []
-    for f in target:
-        if not pa.types.is_nested(f.type):
-            continue
-        existing = current_by_name.get(sources.get(f.name, f.name))
-        if existing is not None and not isinstance(existing.field_type, ice_types.PrimitiveType):
-            skipped.append(f.name)
-    return skipped
 
 
 def _ignored_attribute_changes(
@@ -590,29 +772,260 @@ def _ignored_attribute_changes(
     return notes
 
 
-def _check_op_names(ops: list[MigrationOp]) -> None:
-    """Refuse ops on column names that contain a dot.
+@dataclass
+class _SchemaChanges:
+    """Schema ops grouped by the order they must run in.
 
-    Raises
-    ------
-    ValueError
-        If any op's ``name`` / ``old_name`` / ``new_name`` contains
-        ``"."``.
+    Deletes run first and name fields by their current path. Renames
+    follow, outermost first; each names its parents as the target does
+    and its own field by the current name. Everything after runs on the
+    target names.
     """
-    dotted = sorted(
-        {
-            str(op.args[key])
-            for op in ops
-            for key in ("name", "old_name", "new_name")
-            if "." in str(op.args.get(key) or "")
-        }
-    )
-    if dotted:
-        raise ValueError(
-            f"Column name(s) {', '.join(repr(n) for n in dotted)} contain '.', which "
-            "MigrationContext helpers read as a nested struct path; write this step "
-            "by hand."
-        )
+
+    deletes: list[MigrationOp] = field(default_factory=list)
+    renames: list[MigrationOp] = field(default_factory=list)
+    type_changes: list[MigrationOp] = field(default_factory=list)
+    attributes: list[MigrationOp] = field(default_factory=list)
+    adds: list[MigrationOp] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    dotted: set[str] = field(default_factory=set)
+
+    def path(self, *components: str) -> str:
+        """Join *components* into the dotted path the context helpers take.
+
+        A component that itself contains a dot cannot be addressed that
+        way; it is remembered and :meth:`check_names` raises for it.
+        """
+        self.dotted.update(c for c in components if "." in c)
+        return ".".join(components)
+
+    def merge(self, other: _SchemaChanges) -> None:
+        """Append every group of *other* to this one."""
+        self.deletes += other.deletes
+        self.renames += other.renames
+        self.type_changes += other.type_changes
+        self.attributes += other.attributes
+        self.adds += other.adds
+        self.notes += other.notes
+        self.dotted |= other.dotted
+
+    def ops(self) -> list[MigrationOp]:
+        """All ops, in run order."""
+        return self.deletes + self.renames + self.type_changes + self.attributes + self.adds
+
+    def check_names(self) -> None:
+        """Refuse ops on names that contain a dot.
+
+        Raises
+        ------
+        ValueError
+            If a column or nested field an op names contains ``"."``.
+        """
+        if self.dotted:
+            raise ValueError(
+                f"Column name(s) {', '.join(repr(n) for n in sorted(self.dotted))} contain "
+                "'.', which MigrationContext helpers read as a nested struct path; write "
+                "this step by hand."
+            )
+
+
+@dataclass(frozen=True)
+class _NestedDiff:
+    """What a diff inside a nested column needs to know about the table."""
+
+    schema: IcebergSchema
+    spec: PartitionSpec | None
+    sort_order: SortOrder | None
+    # Only an IcebergSchema target states nullability on purpose, and
+    # only it identifies fields by id (so its renames are implied).
+    ids_from_target: bool
+
+    def nullability(
+        self, out: _SchemaChanges, name: str, cur_required: bool, tgt_required: bool
+    ) -> None:
+        """Emit ``make_optional``, or note a change that is not acted on."""
+        if cur_required and not tgt_required:
+            if self.ids_from_target:
+                out.attributes.append(MigrationOp(kind="make_optional", args={"name": name}))
+        elif tgt_required and not cur_required:
+            out.notes.append(f"{name} (optional -> required)")
+
+    def value(
+        self,
+        cur: ice_types.IcebergType,
+        tgt: ice_types.IcebergType,
+        cur_path: tuple[str, ...],
+        tgt_path: tuple[str, ...],
+        out: _SchemaChanges,
+    ) -> bool:
+        """Diff two types that differ; see :meth:`nested` for the result."""
+        if cur.is_primitive and tgt.is_primitive:
+            out.type_changes.append(
+                MigrationOp(
+                    kind="type_change",
+                    args={
+                        "name": out.path(*tgt_path),
+                        "old_iceberg_type": cur,
+                        "new_iceberg_type": tgt,
+                    },
+                )
+            )
+            return True
+        if cur.is_primitive or tgt.is_primitive:
+            return False
+        return self.nested(cur, tgt, cur_path, tgt_path, out)
+
+    def nested(
+        self,
+        cur: ice_types.IcebergType,
+        tgt: ice_types.IcebergType,
+        cur_path: tuple[str, ...],
+        tgt_path: tuple[str, ...],
+        out: _SchemaChanges,
+    ) -> bool:
+        """
+        Collect the ops that turn nested type *cur* into *tgt*.
+
+        Struct fields are matched by field id: a field only the table
+        has is deleted, one only the target has is added, and one in
+        both is renamed, widened, made optional or given a doc as
+        needed. Lists are followed into their element and maps into
+        their value.
+
+        Parameters
+        ----------
+        cur, tgt : pyiceberg.types.IcebergType
+            The table's type and the target's, both nested.
+        cur_path, tgt_path : tuple of str
+            Path of the type in the table and in the target.
+        out : _SchemaChanges
+            Receives the ops and notes.
+
+        Returns
+        -------
+        bool
+            ``False`` when the change cannot be made field by field: a
+            struct, list or map turning into another kind, a changed map
+            key, or element / key / value ids that do not line up.
+
+        Raises
+        ------
+        ValueError
+            If the field ids of an :class:`IcebergSchema` target imply
+            a rename that would lose or mix up fields.
+        """
+        if isinstance(cur, ice_types.StructType) and isinstance(tgt, ice_types.StructType):
+            return self._struct(cur, tgt, cur_path, tgt_path, out)
+        if isinstance(cur, ice_types.ListType) and isinstance(tgt, ice_types.ListType):
+            if cur.element_id != tgt.element_id:
+                return False
+            element = (*tgt_path, _ELEMENT)
+            if cur.element_type != tgt.element_type and not self.value(
+                cur.element_type, tgt.element_type, (*cur_path, _ELEMENT), element, out
+            ):
+                return False
+            self.nullability(out, out.path(*element), cur.element_required, tgt.element_required)
+            return True
+        if isinstance(cur, ice_types.MapType) and isinstance(tgt, ice_types.MapType):
+            if cur.key_id != tgt.key_id or cur.value_id != tgt.value_id:
+                return False
+            # Iceberg does not allow a map key to change.
+            if not _types_equivalent(cur.key_type, tgt.key_type):
+                return False
+            value = (*tgt_path, _VALUE)
+            if cur.value_type != tgt.value_type and not self.value(
+                cur.value_type, tgt.value_type, (*cur_path, _VALUE), value, out
+            ):
+                return False
+            self.nullability(out, out.path(*value), cur.value_required, tgt.value_required)
+            return True
+        return False
+
+    def _struct(
+        self,
+        cur: ice_types.StructType,
+        tgt: ice_types.StructType,
+        cur_path: tuple[str, ...],
+        tgt_path: tuple[str, ...],
+        out: _SchemaChanges,
+    ) -> bool:
+        cur_by_id = {f.field_id: f for f in cur.fields}
+        target_ids = {f.field_id for f in tgt.fields}
+        if self.ids_from_target:
+            implied = {
+                cur_by_id[f.field_id].name: f.name
+                for f in tgt.fields
+                if f.field_id in cur_by_id and cur_by_id[f.field_id].name != f.name
+            }
+            try:
+                _validate_rename_hints(
+                    implied,
+                    (f.name for f in cur.fields),
+                    (f.name for f in tgt.fields),
+                    source="rename implied by field ID",
+                    within=".".join(tgt_path),
+                )
+            except ValueError as exc:
+                raise ValueError(f"{exc} {_ID_TARGET_ADVICE}") from exc
+
+        for cf in cur.fields:
+            if cf.field_id in target_ids:
+                continue
+            args: dict[str, Any] = {"name": out.path(*cur_path, cf.name)}
+            refs = layout_references(cf, self.schema, self.spec, self.sort_order)
+            if refs:
+                args["referenced_by"] = refs
+            out.deletes.append(MigrationOp(kind="delete_column", args=args))
+
+        for tf in tgt.fields:
+            name = out.path(*tgt_path, tf.name)
+            existing = cur_by_id.get(tf.field_id)
+            if existing is None:
+                out.adds.append(
+                    MigrationOp(
+                        kind="add_column",
+                        args={"name": name, "iceberg_type": tf.field_type, "doc": tf.doc},
+                    )
+                )
+                if tf.required:
+                    out.notes.append(f"{name} (new column added as optional, target is required)")
+                continue
+            if existing.name != tf.name:
+                out.renames.append(
+                    MigrationOp(
+                        kind="rename_column",
+                        args={"old_name": out.path(*tgt_path, existing.name), "new_name": name},
+                    )
+                )
+            if existing.field_type != tf.field_type and not self.value(
+                existing.field_type,
+                tf.field_type,
+                (*cur_path, existing.name),
+                (*tgt_path, tf.name),
+                out,
+            ):
+                return False
+            self.nullability(out, name, existing.required, tf.required)
+            if tf.doc is not None and tf.doc != existing.doc:
+                out.attributes.append(
+                    MigrationOp(
+                        kind="set_doc",
+                        args={
+                            "name": name,
+                            "iceberg_type": tf.field_type,
+                            "doc": tf.doc,
+                            "old_doc": existing.doc,
+                        },
+                    )
+                )
+        return True
+
+
+_ID_TARGET_ADVICE = (
+    "An IcebergSchema target identifies columns by field ID: build it from the "
+    "table's own schema so that the IDs match, or use a pa.Schema or "
+    "SchemaContract target with rename hints."
+)
 
 
 def _check_format_version(ops: list[MigrationOp], format_version: int) -> None:
@@ -669,11 +1082,16 @@ def schema_diff_to_ops(
         target are dropped, except for a non-strict
         :class:`SchemaContract` (``strict=False``, the default), which
         only reconciles the columns it lists and keeps the rest.
-        Nested columns of a :class:`pa.Schema` target are not compared
-        when they already exist, and cannot be added.
+        Struct, list and map columns are compared field by field; the
+        fields inside them are matched by name for these two targets
+        and by field ID for an :class:`IcebergSchema`. A struct states
+        all of its fields: one the target leaves out is dropped.
     rename_hints : dict[str, str], optional
         Map of ``old_column_name`` -> ``new_column_name``. Each entry
-        causes a single ``rename_column`` op instead of drop + add.
+        causes a single ``rename_column`` op instead of drop + add. A
+        field inside a struct is named by its dotted path on both
+        sides, the old side as the table has it and the new side as
+        the target has it (``{"address.zip": "address.postcode"}``).
         Not accepted with an :class:`IcebergSchema` target, whose field
         IDs already identify renames.
     format_version : int, optional
@@ -741,9 +1159,45 @@ def schema_diff_to_ops(
     - ``set_doc`` - args ``{"name", "iceberg_type", "doc", "old_doc"}``,
       for a column whose target doc is set and differs.
 
+    A change inside a struct, list or map column uses the same kinds
+    with a dotted path as the name: ``address.zip`` for a struct field,
+    ``items.element.sku`` for a field of a list's struct element,
+    ``tags.element`` and ``counts.value`` for a list element and a map
+    value. A delete names the field by its current path; a rename names
+    the parents as the target does (the column renames run first); the
+    other ops use the target path. When a nested column cannot be
+    changed field by field (it turns into another kind of type, a map
+    key changes, or an :class:`IcebergSchema` target's element, key or
+    value ids are not the table's), the whole column is one
+    ``type_change``, which the renderer blocks.
+
     A column cannot be made required: an optional column the target
     marks required is left optional, and a new column is added as
     optional, with the target doc when one is set.
+    """
+    return _schema_changes(
+        current=current,
+        target=target,
+        rename_hints=rename_hints,
+        format_version=format_version,
+        spec=spec,
+        sort_order=sort_order,
+    ).ops()
+
+
+def _schema_changes(
+    *,
+    current: IcebergSchema,
+    target: pa.Schema | IcebergSchema | SchemaContract,
+    rename_hints: dict[str, str] | None = None,
+    format_version: int | None = None,
+    spec: PartitionSpec | None = None,
+    sort_order: SortOrder | None = None,
+) -> _SchemaChanges:
+    """Do the work of :func:`schema_diff_to_ops`.
+
+    Returns the grouped ops together with the notes about nullability
+    changes inside nested columns that are not acted on.
     """
     hints = dict(rename_hints or {})
     target_names = _target_names(target)
@@ -756,7 +1210,8 @@ def schema_diff_to_ops(
                 "rename_hints cannot be used with an IcebergSchema target: "
                 "its field IDs already identify renames."
             )
-        _validate_rename_hints(hints, (f.name for f in current.fields), target_names)
+        top_hints, _ = _split_rename_hints(hints, current)
+        _validate_rename_hints(top_hints, (f.name for f in current.fields), target_names)
 
     target_iceberg = _normalise_target(target, current, hints)
     diff = diff_schemas(current, target_iceberg)
@@ -775,16 +1230,12 @@ def schema_diff_to_ops(
                 source="rename implied by field ID",
             )
         except ValueError as exc:
-            raise ValueError(
-                f"{exc} An IcebergSchema target identifies columns by field ID: "
-                "build it from the table's own schema so that the IDs match, or "
-                "use a pa.Schema or SchemaContract target with rename hints."
-            ) from exc
+            raise ValueError(f"{exc} {_ID_TARGET_ADVICE}") from exc
 
     target_by_id = {f.field_id: f for f in target_iceberg.fields}
     current_by_id = {f.field_id: f for f in current.fields}
 
-    ops: list[MigrationOp] = []
+    out = _SchemaChanges()
 
     # Removed columns first - emit before adds so generated migrations
     # don't briefly carry both old and new versions of a soon-to-rename
@@ -792,11 +1243,11 @@ def schema_diff_to_ops(
     if _drops_unlisted(target):
         for removed in diff.removed:
             assert removed.field_id is not None
-            args: dict[str, Any] = {"name": removed.name}
+            args: dict[str, Any] = {"name": out.path(removed.name)}
             refs = layout_references(current_by_id[removed.field_id], current, spec, sort_order)
             if refs:
                 args["referenced_by"] = refs
-            ops.append(MigrationOp(kind="delete_column", args=args))
+            out.deletes.append(MigrationOp(kind="delete_column", args=args))
     elif diff.removed:
         logger.info(
             "Keeping %d column(s) not listed in the non-strict contract: %s",
@@ -807,37 +1258,52 @@ def schema_diff_to_ops(
     # Renames (changed entries with change_type == "renamed").
     for changed in diff.changed:
         if changed.change_type == "renamed":
-            ops.append(
+            out.renames.append(
                 MigrationOp(
                     kind="rename_column",
                     args={
-                        "old_name": changed.old_name,
-                        "new_name": changed.name,
+                        "old_name": out.path(str(changed.old_name)),
+                        "new_name": out.path(changed.name),
                     },
                 )
             )
 
-    # Type changes - keep the actual IcebergType instances so the
-    # renderer can check the promotion rule and nested types.
-    for changed in diff.changed:
-        if changed.change_type == "type_changed":
-            # FieldChange.field_id is typed Optional[int]; the
-            # diff_schemas path only emits "type_changed" entries for
-            # fields present in both schemas, so the id is guaranteed
-            # populated here.
-            assert changed.field_id is not None
-            old_type = current_by_id[changed.field_id].field_type
-            new_type = target_by_id[changed.field_id].field_type
-            ops.append(
-                MigrationOp(
-                    kind="type_change",
-                    args={
-                        "name": changed.name,
-                        "old_iceberg_type": old_type,
-                        "new_iceberg_type": new_type,
-                    },
-                )
+    # Type changes, in field-id order. A primitive change keeps the
+    # actual IcebergType instances so the renderer can check the
+    # promotion rule. A change inside a struct, list or map column is
+    # broken down field by field; when that is not possible (the column
+    # turns into another kind of type, or a map key changes) the whole
+    # column is emitted as one type change, which the renderer blocks.
+    # Types are compared with ``!=`` rather than through the diff's
+    # strings, which leave out whether a list element is required.
+    nested_diff = _NestedDiff(
+        schema=current,
+        spec=spec,
+        sort_order=sort_order,
+        ids_from_target=isinstance(target, IcebergSchema),
+    )
+    for field_id in sorted(set(current_by_id) & set(target_by_id)):
+        old_field, new_field = current_by_id[field_id], target_by_id[field_id]
+        old_type, new_type = old_field.field_type, new_field.field_type
+        if old_type == new_type:
+            continue
+        if not (old_type.is_primitive or new_type.is_primitive):
+            inside = _SchemaChanges()
+            if nested_diff.nested(
+                old_type, new_type, (old_field.name,), (new_field.name,), inside
+            ):
+                out.merge(inside)
+                continue
+        out.type_changes.append(
+            MigrationOp(
+                kind="type_change",
+                args={
+                    "name": out.path(new_field.name),
+                    "old_iceberg_type": old_type,
+                    "new_iceberg_type": new_type,
+                },
             )
+        )
 
     # Nullability and doc of columns that stay. The renames and type
     # changes above have run by then, so these ops use the target name
@@ -851,13 +1317,15 @@ def schema_diff_to_ops(
         if existing is None:
             continue
         if explicit_nullability and existing.required and not target_field.required:
-            ops.append(MigrationOp(kind="make_optional", args={"name": target_field.name}))
+            out.attributes.append(
+                MigrationOp(kind="make_optional", args={"name": out.path(target_field.name)})
+            )
         if target_field.doc is not None and target_field.doc != existing.doc:
-            ops.append(
+            out.attributes.append(
                 MigrationOp(
                     kind="set_doc",
                     args={
-                        "name": target_field.name,
+                        "name": out.path(target_field.name),
                         "iceberg_type": target_field.field_type,
                         "doc": target_field.doc,
                         "old_doc": existing.doc,
@@ -869,21 +1337,21 @@ def schema_diff_to_ops(
     for added in diff.added:
         assert added.field_id is not None
         target_field = target_by_id[added.field_id]
-        ops.append(
+        out.adds.append(
             MigrationOp(
                 kind="add_column",
                 args={
-                    "name": added.name,
+                    "name": out.path(added.name),
                     "iceberg_type": target_field.field_type,
                     "doc": target_field.doc,
                 },
             )
         )
 
-    _check_op_names(ops)
+    out.check_names()
     if format_version is not None:
-        _check_format_version(ops, format_version)
-    return ops
+        _check_format_version(out.ops(), format_version)
+    return out
 
 
 # ===========================================================================
@@ -1721,18 +2189,12 @@ def _render_make_optional(op: MigrationOp) -> tuple[_Side, _Side]:
 
 def _render_set_doc(op: MigrationOp) -> tuple[_Side, _Side]:
     name = op.args["name"]
-    type_src = type_to_source(op.args["iceberg_type"])
-    # A column that had no doc gets an empty one back: enforce_column
-    # reads doc=None as "leave the doc alone".
+    # A column that had no doc gets an empty one back, which clears it.
     old_doc = op.args.get("old_doc") or ""
-
-    def call(doc: str) -> str:
-        return f"ctx.enforce_column(target_table, {name!r}, {type_src or '...'}, doc={doc!r})"
-
-    if type_src is None:
-        reason = f"column {name!r}: its type is not auto-renderable; set the doc by hand"
-        return _Blocked(reason, (call(op.args["doc"]),)), _Blocked(reason, (call(old_doc),))
-    return [call(op.args["doc"])], [call(old_doc)]
+    return (
+        [f"ctx.set_column_doc(target_table, {name!r}, {op.args['doc']!r})"],
+        [f"ctx.set_column_doc(target_table, {name!r}, {old_doc!r})"],
+    )
 
 
 _RENDERERS: dict[str, Callable[[MigrationOp], tuple[_Side, _Side]]] = {
@@ -2330,10 +2792,11 @@ class RevisionPlan:
         Table columns a non-strict contract does not list; they are
         kept.
     ignored_changes : list of str
-        Columns the target marks required that stay, or are added as,
-        optional.
+        Columns and nested fields the target marks required that stay,
+        or are added as, optional.
     uncompared_columns : list of str
-        Nested columns a ``pa.Schema`` target could not be compared on.
+        Always empty: nested columns are compared for every target.
+        Kept so code written for 0.5 keeps working.
     upgrade_blockers : list of str
         Reasons the generated ``upgrade()`` raises until it is edited.
     downgrade_blockers : list of str
@@ -2395,7 +2858,7 @@ def diff_table(
         If *target* is not a supported schema object.
     """
     current = table.schema()
-    ops = schema_diff_to_ops(
+    changes = _schema_changes(
         current=current,
         target=target,
         rename_hints=rename_hints,
@@ -2403,6 +2866,7 @@ def diff_table(
         spec=table.spec(),
         sort_order=table.sort_order(),
     )
+    ops = changes.ops()
     if layout is not None and not layout.is_empty():
         ops = ops + layout_diff_to_ops(
             table=table,
@@ -2414,8 +2878,8 @@ def diff_table(
     return RevisionPlan(
         ops=ops,
         kept_columns=_unlisted_columns_kept(current, target, rename_hints),
-        ignored_changes=_ignored_attribute_changes(current, target, rename_hints),
-        uncompared_columns=_uncompared_nested_columns(current, target, rename_hints),
+        ignored_changes=_ignored_attribute_changes(current, target, rename_hints) + changes.notes,
+        uncompared_columns=[],
         upgrade_blockers=upgrade_blockers,
         downgrade_blockers=downgrade_blockers,
         risk=ops_risk(ops),

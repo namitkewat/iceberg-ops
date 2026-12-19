@@ -21,11 +21,6 @@ or for something missing, open an issue or start a Discussion (Ideas).
 
 ## Next (0.6): more catalogs, deeper autogenerate
 
-- Autogenerate diffs for changes inside nested types (a field added to a
-  struct).
-- A saved plan: review what `migrate` will do, then apply it only if
-  nothing changed since.
-- One integration test against a REST catalog.
 - A spec-correct Apache Polaris policy executor, after the live smoke run
   above.
 - Data mover: a reader that bounds memory per source file, and a versioned

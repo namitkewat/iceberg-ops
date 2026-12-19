@@ -107,7 +107,9 @@ selects a catalog with ``--catalog`` or ``--catalog-name`` (see
    * - REST (Apache Polaris, Nessie, Lakekeeper, ...)
      - ``load_catalog(name)`` or ``CatalogFactory.build("rest", ...)``
      - ``--catalog-name NAME`` or ``--catalog rest``
-     - Through PyIceberg; not tested against a live server
+     - Integration-tested in CI against the Apache Iceberg REST fixture
+       server (migrations, claims, drift detection, autogenerate and
+       the CLI). Not tested against Polaris, Nessie or Lakekeeper.
    * - AWS Glue
      - ``load_catalog(name)`` or ``CatalogFactory.build("glue", ...)``
      - ``--catalog-name NAME`` or ``--catalog glue``

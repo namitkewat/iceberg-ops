@@ -894,7 +894,8 @@ def init(ctx, force):
     help=(
         "old:new pair telling autogen to emit a rename_column op instead "
         "of drop+add. Repeatable (e.g. --rename-hint name:full_name "
-        "--rename-hint score:rating)."
+        "--rename-hint score:rating). A field inside a struct is named by "
+        "its dotted path on both sides (address.zip:address.postcode)."
     ),
 )
 @click.pass_context
@@ -1261,15 +1262,9 @@ def _do_revision_autogenerate(
         )
     elif found.risk == "irreversible":
         click.echo("Risk: irreversible (the downgrade cannot restore the previous state).")
-    if not ops and not found.uncompared_columns:
+    if not ops:
         compared = "schema" if layout.is_empty() else "schema or layout"
         click.echo(f"(No {compared} differences detected - the migration body is a no-op.)")
-    if found.uncompared_columns:
-        click.echo(
-            f"Warning: nested column(s) {', '.join(found.uncompared_columns)} were not "
-            "compared (pa.Schema target); write any change to them by hand.",
-            err=True,
-        )
     if found.kept_columns:
         click.echo(
             f"Kept {len(found.kept_columns)} column(s) not listed in the non-strict contract: "
@@ -1320,19 +1315,47 @@ def current(ctx):
     default=False,
     help="Run pending migrations that declare risk = 'destructive' (a column or table drop).",
 )
+@click.option(
+    "--plan",
+    "plan_path",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help=(
+        "Apply a plan saved by 'plan --out', and only if nothing changed since it "
+        "was made. Cannot be combined with --target."
+    ),
+)
 @click.pass_context
-def migrate(ctx, target, allow_destructive):
+def migrate(ctx, target, allow_destructive, plan_path):
     """Apply pending migrations.
 
     A pending migration that declares risk = "destructive" (generated
     migrations that drop a column do) stops the run before anything is
     applied, unless --allow-destructive is given. plan shows the risk
     each pending migration declares.
+
+    With --plan, the run applies what a saved plan lists and nothing
+    else. It stops before anything is applied when a version was
+    applied or rolled back since the plan was made, a migration file
+    was added, removed or edited, or the plan is for another namespace.
     """
     _ensure_utf8_stdio()
+    saved = None
+    if plan_path is not None:
+        if target is not None:
+            raise click.UsageError("--plan cannot be combined with --target.")
+        from iceberg_ops.results import PlanResult
+
+        try:
+            saved = PlanResult.load(plan_path)
+        except (OSError, ValueError) as exc:
+            raise click.UsageError(f"--plan: {exc}") from exc
     runner = _build_runner(ctx.obj)
     with _runner_errors():
-        _emit(ctx.obj, runner.migrate(target=target, allow_destructive=allow_destructive))
+        _emit(
+            ctx.obj,
+            runner.migrate(target=target, allow_destructive=allow_destructive, plan=saved),
+        )
 
 
 @main.command()
@@ -1498,13 +1521,40 @@ def repair(ctx, release_claims, checksums, accept_drift, tables, dry_run, versio
     callback=_normalize_target,
     help=f"Show only migrations up to this version. {_TARGET_HELP}",
 )
+@click.option(
+    "--out",
+    "out_path",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help=(
+        "Also save the plan to this file. 'migrate --plan FILE' then applies it, "
+        "and only if nothing changed since."
+    ),
+)
 @click.pass_context
-def plan(ctx, target):
-    """Preview pending migrations without applying."""
+def plan(ctx, target, out_path):
+    """Preview pending migrations without applying.
+
+    With --out, the plan is also written to a file: the applied
+    versions and each pending migration with the checksum of its file.
+    Review it, then run 'migrate --plan FILE'. The file holds no
+    credentials.
+    """
     _ensure_utf8_stdio()
     runner = _build_runner(ctx.obj)
     with _runner_errors():
-        _emit(ctx.obj, runner.plan(target=target))
+        result = runner.plan(target=target)
+        if out_path is not None:
+            try:
+                result.save(out_path)
+            except OSError as exc:
+                raise click.ClickException(f"Cannot write the plan to {out_path}: {exc}") from exc
+            # To stderr, so --format json output stays one JSON document.
+            click.echo(
+                f"Saved the plan to {out_path}. Apply it with: migrate --plan {out_path}",
+                err=True,
+            )
+        _emit(ctx.obj, result)
 
 
 @main.command()

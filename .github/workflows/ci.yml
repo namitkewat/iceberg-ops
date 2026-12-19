@@ -104,6 +104,65 @@ jobs:
       - name: pytest
         run: .venv/bin/pytest -W error::DeprecationWarning
 
+  rest-catalog:
+    name: REST catalog integration
+    runs-on: ubuntu-24.04
+    env:
+      # The catalog server writes table metadata and the tests write data
+      # files, so both need the warehouse at the same path.
+      WAREHOUSE: /tmp/iceberg-warehouse
+      # apache/iceberg-rest-fixture:1.10.1, pinned by digest. To move to
+      # a newer tag, replace the digest with the one `docker buildx
+      # imagetools inspect apache/iceberg-rest-fixture:<tag>` prints.
+      REST_IMAGE: apache/iceberg-rest-fixture@sha256:f7d679d30ac9c640bdeb2c015dff533cd3c8f1c7d491ebcb5d436f9a42db1d6f
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Start the REST catalog
+        run: |
+          mkdir -p "${WAREHOUSE}"
+          # The server runs as the runner's user, so both sides can write
+          # the warehouse. /etc/passwd is mounted because the server's
+          # file system layer needs a name for that user.
+          docker run --detach --name iceberg-rest \
+            --user "$(id -u):$(id -g)" \
+            --publish 127.0.0.1:8181:8181 \
+            --env "CATALOG_WAREHOUSE=file://${WAREHOUSE}" \
+            --volume "${WAREHOUSE}:${WAREHOUSE}" \
+            --volume /etc/passwd:/etc/passwd:ro \
+            "${REST_IMAGE}"
+          for _ in $(seq 1 30); do
+            if curl --silent --fail --output /dev/null http://127.0.0.1:8181/v1/config; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "The REST catalog did not start." >&2
+          docker logs iceberg-rest
+          exit 1
+      - name: pytest (a skipped test fails the job)
+        env:
+          ICEBERG_OPS_TEST_REST_URI: http://127.0.0.1:8181
+        run: |
+          pytest tests/test_rest_catalog.py -W error::DeprecationWarning -rs | tee rest.log
+          if grep -q "skipped" rest.log; then
+            echo "REST catalog tests were skipped." >&2
+            exit 1
+          fi
+      - name: Catalog server log
+        if: failure()
+        run: docker logs iceberg-rest
+
   docs:
     name: Docs (sphinx -W)
     runs-on: ubuntu-24.04

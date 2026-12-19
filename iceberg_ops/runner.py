@@ -146,6 +146,7 @@ from iceberg_ops.results import (
     MigrateResult,
     MigrationFailedError,
     MigrationState,
+    PlanChangedError,
     PlanResult,
     RepairResult,
     RollbackResult,
@@ -869,7 +870,10 @@ class MigrationRunner:
         -------
         PlanResult
             The migrations ``migrate(target)`` would apply, in order,
-            each with the ``risk`` its file declares.
+            each with the ``risk`` its file declares, together with the
+            applied versions and the pending files' checksums. Save it
+            with ``PlanResult.save`` and pass it to
+            ``migrate(plan=...)`` to apply exactly what was reviewed.
 
         Raises
         ------
@@ -889,11 +893,7 @@ class MigrationRunner:
             if m.version not in applied and (target_v is None or m.version <= target_v)
         ]
 
-        result = PlanResult(
-            namespace=self._namespace,
-            target=target_v,
-            pending=tuple(self._state(m, "pending") for m in pending),
-        )
+        result = self._plan_result(target_v, pending, applied)
 
         self._say(f"\nMigration Plan  (namespace: {self._namespace})")
         self._say("=" * 72)
@@ -917,8 +917,28 @@ class MigrationRunner:
         self._say()
         return result
 
+    def _plan_result(
+        self, target: str | None, pending: list[BaseMigration], applied: Iterable[str]
+    ) -> PlanResult:
+        """Build the :class:`PlanResult` for *pending* as discovered just now."""
+        return PlanResult(
+            namespace=self._namespace,
+            target=target,
+            pending=tuple(self._state(m, "pending") for m in pending),
+            applied=tuple(sorted(applied)),
+            checksums={
+                m.version: self._checksums[m.version]
+                for m in pending
+                if m.version in self._checksums
+            },
+        )
+
     def migrate(
-        self, target: str | int | None = None, *, allow_destructive: bool = False
+        self,
+        target: str | int | None = None,
+        *,
+        allow_destructive: bool = False,
+        plan: PlanResult | None = None,
     ) -> MigrateResult:
         """
         Apply all pending migrations up to *target* (or all if target is
@@ -951,6 +971,14 @@ class MigrationRunner:
             "destructive"`` (a column or table drop). Without it such a
             run is refused before anything is applied. Migrations that
             declare no risk are not affected.
+        plan : PlanResult, optional
+            A plan made earlier by :meth:`plan` (usually read back with
+            ``PlanResult.load``). The run applies the plan's pending
+            migrations, up to the plan's target, and only if nothing
+            changed since: the same versions are applied and the same
+            migration files are pending, with the same checksums. Do
+            not pass *target* as well. A destructive migration in the
+            plan still needs *allow_destructive*.
 
         Returns
         -------
@@ -961,7 +989,12 @@ class MigrationRunner:
         Raises
         ------
         ValueError
-            If *target* is malformed or names no discovered migration.
+            If *target* is malformed or names no discovered migration,
+            if *target* and *plan* are both given, or if *plan* was made
+            for another namespace. Nothing is applied.
+        PlanChangedError
+            If *plan* no longer describes what the run would do (a
+            ``RuntimeError``; its ``differences`` say what changed).
             Nothing is applied.
         FileNotFoundError
             If the migrations directory does not exist.
@@ -996,7 +1029,24 @@ class MigrationRunner:
         interrupt (Ctrl-C) during ``upgrade()`` is recorded as a failed
         attempt too, so it leaves no claim behind.
         """
+        if plan is not None:
+            if target is not None:
+                raise ValueError(
+                    "migrate takes a target or a plan, not both: the plan carries its target."
+                )
+            if plan.namespace != self._namespace:
+                raise ValueError(
+                    f"The plan was made for namespace {plan.namespace!r}, not {self._namespace!r}."
+                )
         all_migs = self._discover()
+        if plan is not None and plan.target is not None:
+            if plan.target not in {m.version for m in all_migs}:
+                raise PlanChangedError(
+                    f"The plan no longer matches namespace {self._namespace!r}: its target "
+                    f"{plan.target} is not a migration file any more. Nothing was applied.",
+                    differences=(f"{plan.target} is in the plan but its migration file is gone",),
+                )
+            target = plan.target
         target_v = _resolve_target(target, (m.version for m in all_migs))
         baseline = self._check_no_concurrent_migration()
         self._warn_about_edits(all_migs)
@@ -1005,6 +1055,16 @@ class MigrationRunner:
             for m in all_migs
             if m.version not in baseline and (target_v is None or m.version <= target_v)
         ]
+
+        if plan is not None:
+            differences = plan.differences(self._plan_result(target_v, pending, baseline))
+            if differences:
+                raise PlanChangedError(
+                    f"The plan no longer matches namespace {self._namespace!r}: "
+                    f"{'; '.join(differences)}. Nothing was applied. Make the plan again "
+                    "and review it.",
+                    differences=tuple(differences),
+                )
 
         if not pending:
             self._say(f"  [{self._namespace}] All migrations are up to date.")

@@ -135,6 +135,7 @@ Rules for migration files:
 | `delete_column(name, column)` | Metadata-only drop; raises if the column is missing; re-adding the name later creates a new, empty column |
 | `delete_column_if_exists(name, column)` | Idempotent drop: a column that is already gone is skipped. Prefer it in `upgrade()` |
 | `make_column_optional(name, column)` | Idempotent: a required column accepts nulls. No way back, so the `downgrade()` raises |
+| `set_column_doc(name, column, doc)` | Idempotent: set a column's description (any type); `""` clears it |
 | `set_identifier_fields(name, *columns)` | Declare the row-identity columns (required columns only); no columns clears them |
 | `move_column(name, column, first=True)` / `before=other` / `after=other` | Change the column order; data files are not rewritten |
 | `rename_table(name, new_name)` | Idempotent table rename or move to another namespace |
@@ -146,8 +147,10 @@ Rules for migration files:
 | `set_compaction_target_size(name, target_mb)` | Set `write.target-file-size-bytes` |
 | `load_table(name)`, `qualified(name)` | Escape hatches to the PyIceberg `Table` and the full identifier |
 
-Column names may be dotted paths (`"address.zip"`) for nested struct
-fields. `BaseMigration` also offers optional `pre_upgrade`, `post_upgrade`,
+Column names may be dotted paths for fields inside a column:
+`"address.zip"` for a struct field, `"items.element.sku"` for a field of
+a list's struct element, `"tags.element"` and `"counts.value"` for a list
+element and a map value. `BaseMigration` also offers optional `pre_upgrade`, `post_upgrade`,
 `pre_downgrade` and `post_downgrade` hooks; an exception in `pre_upgrade`
 stops the migration and records it as failed.
 
@@ -164,21 +167,28 @@ iceberg-ops revision --autogenerate -m "add status" \
   `columns:` list of `name`, `type`, optional `required` and `doc`; types
   such as `long`, `double`, `string`, `timestamptz`) or
   `--target-schema-arrow module:attr` (an importable `pyarrow.Schema`).
-  With a `pyarrow.Schema` target, existing struct, list and map columns
-  are not compared and are treated as unchanged; write changes to them
-  by hand.
+- Struct, list and map columns are compared field by field; a change
+  inside one becomes a step on a dotted path. A struct in the target
+  states all of its fields, so a field it leaves out is dropped.
 - Without hints a renamed column appears as a drop plus an add; pass
-  `--rename-hint old:new` (repeatable) to emit a rename.
-- From the CLI only columns are diffed. Partition spec, sort order and
-  property changes are written by hand.
+  `--rename-hint old:new` (repeatable) to emit a rename. For a field
+  inside a struct give both dotted paths:
+  `--rename-hint address.zip:address.postcode`.
+- Partitioning, sort order and properties are diffed too when the YAML
+  has `partition_by`, `sort_by` or `properties` keys (or a separate
+  `--target-layout-yaml PATH`); a key that is absent is not compared.
+- A generated migration that drops a column or a nested field declares
+  `risk = "destructive"`; `migrate` refuses it without
+  `--allow-destructive`.
 - Needs the catalog and namespace, and an existing migrations directory.
 
 ## Run and inspect
 
 | Command | Effect |
 |---|---|
-| `iceberg-ops plan [--target V]` | Preview pending migrations; writes nothing to the catalog |
+| `iceberg-ops plan [--target V] [--out FILE]` | Preview pending migrations; writes nothing to the catalog. `--out` saves the plan |
 | `iceberg-ops migrate [--target V]` | Apply pending migrations in version order |
+| `iceberg-ops migrate --plan FILE` | Apply a saved plan, and only if nothing changed since it was made (exit 1 otherwise, nothing applied) |
 | `iceberg-ops status` (alias `current`) | Applied / pending / failed state per version |
 | `iceberg-ops history` | Recorded history rows for the namespace |
 | `iceberg-ops rollback [--steps N] [--target V]` | Run `downgrade()` newest first; default one step; `--target V` undoes everything after V |

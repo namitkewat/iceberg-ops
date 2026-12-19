@@ -97,7 +97,10 @@ python .github/scripts/check_dist.py dist
 ```
 
 CI runs the tests on Python 3.12 to 3.15 (Ubuntu), Python 3.12
-(Windows), and once at the lowest declared dependency versions. Ruff and
+(Windows), and once at the lowest declared dependency versions. One
+more job runs `tests/test_rest_catalog.py` against a REST catalog
+container; those tests are skipped unless `ICEBERG_OPS_TEST_REST_URI`
+is set (CONTRIBUTING.md shows how to start the server). Ruff and
 mypy settings live in `pyproject.toml`.
 
 ## Tests

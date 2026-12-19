@@ -40,6 +40,23 @@ pytest -W error::DeprecationWarning
 sphinx-build -W --keep-going -b html docs docs/_build/html   # needs .[docs]
 ```
 
+CI also runs `tests/test_rest_catalog.py` against a real REST catalog
+server. Those tests are skipped unless `ICEBERG_OPS_TEST_REST_URI` is
+set. To run them on Linux or macOS (on Windows, use WSL: the server and
+the tests must see the warehouse at the same path):
+
+```bash
+mkdir -p /tmp/iceberg-warehouse
+docker run --detach --name iceberg-rest --user "$(id -u):$(id -g)" \
+  --publish 127.0.0.1:8181:8181 \
+  --env CATALOG_WAREHOUSE=file:///tmp/iceberg-warehouse \
+  --volume /tmp/iceberg-warehouse:/tmp/iceberg-warehouse \
+  --volume /etc/passwd:/etc/passwd:ro \
+  apache/iceberg-rest-fixture:1.10.1
+ICEBERG_OPS_TEST_REST_URI=http://127.0.0.1:8181 pytest tests/test_rest_catalog.py
+docker rm --force iceberg-rest
+```
+
 CI also lints the GitHub Actions workflows with zizmor
 (`zizmor --offline .github/`), and builds the sdist and wheel from
 hash-pinned build tools (`.github/requirements/release-build.txt`) and

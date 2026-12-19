@@ -44,13 +44,18 @@ recorded in a history table that lives next to your data.
 - **A guard on destructive changes.** A migration declares its risk
   (generated ones do it for you); `plan` shows it, and `migrate` will not
   run one that drops a column or a table without `--allow-destructive`.
+- **Review, then apply exactly that.** `plan --out plan.json` saves what
+  `migrate` would do; `migrate --plan plan.json` applies it, and stops
+  before the first step if a migration was applied, rolled back, added,
+  removed or edited in between.
 - **Autogenerate.** `revision --autogenerate` diffs a live table against a
   YAML schema contract or a `pyarrow.Schema` and writes a migration file
   for you to review. Renames come from explicit `--rename-hint old:new`
   pairs. A step that cannot run makes the generated `upgrade()` raise,
   and a step that cannot be undone makes the generated `downgrade()`
-  raise, before any step runs. Changes to struct, list and map columns
-  are written by hand. Partition, sort-order and property changes are
+  raise, before any step runs. Changes inside struct, list and map
+  columns are generated on dotted paths such as `address.zip`.
+  Partition, sort-order and property changes are
   generated too, from `partition_by`, `sort_by` and `properties` keys in
   the YAML. The
   [autogenerate guide](https://namitkewat.github.io/iceberg-ops/autogenerate.html)
@@ -353,13 +358,15 @@ focuses.
 
 Alpha. The test suite (more than 1,000 tests) runs against real SQLite and
 in-memory PyIceberg catalogs, without mocking PyIceberg, on Linux
-(Python 3.12 to 3.15) and Windows (Python 3.12).
+(Python 3.12 to 3.15) and Windows (Python 3.12). One CI job also runs
+migrations against a real REST catalog server (the Apache Iceberg REST
+fixture).
 
 Next up, from the [roadmap](https://github.com/namitkewat/iceberg-ops/blob/main/ROADMAP.md):
 
-- autogenerate for changes inside nested types
-- a saved plan that is applied only if nothing changed since
-- an integration test against a REST catalog
+- a spec-correct Apache Polaris policy executor
+- a data mover reader that bounds memory per source file, and a versioned
+  checkpoint format
 
 ## Links
 

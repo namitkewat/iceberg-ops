@@ -842,10 +842,14 @@ class SchemaEvolutionHelper:
         """
         Raise ``ValueError`` if the parent struct of a dotted *col_name*
         does not exist in the current schema.
+
+        The element of a list (``"tags.element"``) and the key or value
+        of a map (``"counts.value"``) are accepted too: their parent is
+        the list or map column.
         """
         if "." not in col_name:
             return
-        parent_path = col_name.rsplit(".", 1)[0]
+        parent_path, leaf = col_name.rsplit(".", 1)
         self.table.refresh()
         try:
             parent_field = self.table.schema().find_field(parent_path)
@@ -854,6 +858,11 @@ class SchemaEvolutionHelper:
                 f"Parent struct '{parent_path}' does not exist in the schema. "
                 f"Cannot operate on nested field '{col_name}'."
             ) from None
+        parent_type = parent_field.field_type
+        if (isinstance(parent_type, ice_types.ListType) and leaf == "element") or (
+            isinstance(parent_type, ice_types.MapType) and leaf in ("key", "value")
+        ):
+            return
         if not hasattr(parent_field.field_type, "fields"):
             raise ValueError(
                 f"Field '{parent_path}' is not a struct type "

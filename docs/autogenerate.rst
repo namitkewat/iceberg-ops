@@ -105,8 +105,7 @@ What each op renders to:
        map types included (and the target doc, if any)
      - ``ctx.delete_column_if_exists(...)``
    * - ``set_doc``
-     - ``ctx.enforce_column(...)`` with the column's type and the new
-       doc
+     - ``ctx.set_column_doc(...)`` with the new doc
      - the same call with the old doc (an empty doc if there was none)
    * - ``make_optional``
      - ``ctx.make_column_optional(...)``
@@ -209,7 +208,8 @@ Flags:
   rename rather than drop + add. Hints are validated: an unknown
   column, an old name that is still in the target, a new name that
   already exists (swaps and chains), or two hints with the same name
-  are usage errors (exit 2).
+  are usage errors (exit 2). A field inside a struct is named by its
+  dotted path on both sides: ``--rename-hint address.zip:address.postcode``.
 
 Plain ``iceberg-ops revision`` errors when any autogen flag is set
 without ``--autogenerate`` so misuse is caught early. After writing the
@@ -368,6 +368,56 @@ Python API
    runner.migrate()  # renames amount -> order_amount
    runner.rollback()  # renames it back
 
+Struct, list and map columns
+----------------------------
+
+A struct, list or map column is compared field by field, with every
+kind of target. Each difference becomes a step on the field's dotted
+path, the form the ``MigrationContext`` helpers take:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 46 54
+
+   * - Difference
+     - Generated step
+   * - A field added to a struct
+     - ``ctx.enforce_column(table, "address.city", ...)``
+   * - A field added to the struct a list holds, or a map's value
+     - ``"items.element.price"``, ``"props.value.weight"``
+   * - A field removed from a struct
+     - ``ctx.delete_column_if_exists(table, "address.zip")`` (the
+       migration is destructive)
+   * - A field renamed inside a struct
+     - ``ctx.enforce_rename(table, "address.zip", "address.postcode")``
+   * - A field, list element or map value widened (``int`` to ``long``)
+     - ``ctx.enforce_column(table, "tags.element", ice_types.LongType())``
+   * - A doc set on a field
+     - ``ctx.set_column_doc(table, "address.zip", "...")``
+
+The rules are the ones for top-level columns:
+
+* A ``pa.Schema`` or ``SchemaContract`` target matches the fields
+  inside a column **by name**, so a renamed field is a drop and an add
+  unless a rename hint names both paths: the old one as the table has
+  it, the new one as the target has it
+  (``--rename-hint address.zip:address.postcode``). A field can only be
+  renamed inside its own struct. A ``pyiceberg.schema.Schema`` target
+  matches them **by field ID**, so build it from the table's own
+  schema.
+* A struct in the target states all of its fields. A field the target
+  leaves out is dropped, also with a non-strict contract (which is what
+  ``SchemaContract.validate`` expects of a struct).
+* A field is never made required. A ``pa.Schema`` field is nullable
+  unless it says otherwise, so a nullable target field does not loosen
+  a required one either; only a ``pyiceberg.schema.Schema`` target
+  makes a field, a list element or a map value optional.
+* A column that turns into another kind of type (a struct into a list,
+  a string into a struct) or a map whose key type changes cannot be
+  evolved in place. It is emitted as one type change that makes
+  ``upgrade()`` raise, and none of the column's other changes are
+  generated.
+
 Limitations
 -----------
 
@@ -375,7 +425,7 @@ Limitations
   Python) -- the differ has no other way to disambiguate a rename from
   a drop + add.
 * Steps that cannot run as generated (a type change that is not a
-  promotion, a change inside a nested type) or cannot be reversed
+  promotion, a nested column that changes kind) or cannot be reversed
   (column drop, type widening, a column made optional, partition-field
   removal, replacing a sort order that could not be recorded, property
   removal without a recorded old value) make the affected method raise
@@ -384,19 +434,10 @@ Limitations
 * Type changes are one-way. Only ``int -> long``, ``float -> double``
   and decimal precision widening at the same scale are emitted; the
   generated downgrade of a type change always raises.
-* Nested types (``Struct`` / ``List`` / ``Map``): a **new** nested
-  column is generated like any other, from a ``SchemaContract`` or
-  ``pyiceberg.schema.Schema`` target. A **change inside** an existing
-  nested column (a field added to a struct, for example) is not: it
-  blocks the ``upgrade()`` until you write that step by hand, with a
-  dotted path such as ``ctx.enforce_column(table, "address.zip", ...)``.
-  With a ``pa.Schema`` target, nested columns that already exist are
-  not compared (a warning is logged, and the CLI prints one naming
-  them) and a new nested column is rejected with ``ValueError``. A
-  nested column in a ``SchemaContract`` target is compared by structure
-  (names, types and nullability; field IDs and nested docs are
-  ignored), as ``SchemaContract.validate`` does: an equivalent type is
-  unchanged, a different one blocks the ``upgrade()``.
+* The order of the fields inside a struct is not compared, and no step
+  moves a field.
+* A column or field whose name contains a dot is refused: the context
+  helpers read a dot as a path.
 * A ``pa.Schema`` target keeps nanosecond precision:
   ``pa.timestamp("ns")`` means ``timestamp_ns``, which needs a
   format-version-3 table, and adding one to a version 2 table is

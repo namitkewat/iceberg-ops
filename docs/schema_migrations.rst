@@ -144,6 +144,9 @@ declared from an Arrow type can also be written with it:
   required column accept nulls. Idempotent. There is no safe way back
   (Iceberg does not check for nulls when a column becomes required), so
   the ``downgrade()`` should raise ``NotImplementedError``.
+* ``ctx.set_column_doc(identifier, column_name, doc)`` -- set the
+  description of a column of any type; an empty string clears it.
+  Idempotent.
 * ``ctx.set_identifier_fields(identifier, *column_names)`` -- declare
   the columns that identify a row (not enforced as unique). Replaces the
   current set; no names clears it. The columns must be required.
@@ -687,8 +690,8 @@ Python, against a throwaway in-memory catalog:
 Every command prints its report and returns it as a result object from
 ``iceberg_ops.results`` (``StatusResult``, ``PlanResult``,
 ``MigrateResult``, ``RollbackResult``, ``StampResult``,
-``RepairResult``, ``HistoryResult``), each with a ``to_dict()`` for
-JSON. Pass
+``RepairResult``, ``HistoryResult``, ``DriftResult``), each with a
+``to_dict()`` for JSON. Pass
 ``echo=None`` to ``MigrationRunner`` to run silently, or any callable
 to receive the report lines. When a migration fails, ``migrate()``
 raises ``MigrationFailedError`` (a ``RuntimeError``) whose ``applied``
@@ -747,6 +750,58 @@ runner verifies, so a hand-written ``ctx.delete_column(...)`` is only
 guarded if its migration says ``risk = "destructive"``. ``rollback`` is
 not guarded: undoing a migration is always a deliberate act, and
 ``rollback --dry-run`` shows what it would undo.
+
+Review a plan, then apply it
+----------------------------
+
+``plan`` shows what ``migrate`` would do at the moment you look. When
+the review and the run are apart (a pull request and a deploy, an
+approval step in a pipeline), save the plan and apply that file:
+
+.. code-block:: bash
+
+   iceberg-ops plan --out plan.json        # review this, attach it to the approval
+   iceberg-ops migrate --plan plan.json    # applies exactly what the plan lists
+
+``migrate --plan`` stops before it applies anything, with exit status
+1, when the plan no longer describes what the run would do:
+
+* a version was applied, or rolled back, since the plan was made;
+* a migration file was added that would now be pending, or a planned
+  one was removed;
+* the file of a planned migration was edited (its checksum differs;
+  line endings alone do not count).
+
+The message names each difference. Make the plan again and review it.
+
+The plan is a small JSON file: the namespace, the target, the versions
+that were applied, and each pending migration with its description,
+risk and file checksum. It holds no credentials and no table data. A
+plan made with ``--target`` covers the versions up to that target, so
+a migration file added after it does not disturb the plan; ``--plan``
+and ``--target`` cannot be combined. A destructive migration in a plan
+still needs ``--allow-destructive`` on the ``migrate`` command.
+
+From Python:
+
+.. code-block:: python
+
+   # illustrative
+   from iceberg_ops.results import PlanChangedError, PlanResult
+
+   runner.plan().save("plan.json")
+   ...
+   try:
+       runner.migrate(plan=PlanResult.load("plan.json"))
+   except PlanChangedError as exc:
+       print(exc.differences)
+
+What the plan pins is the migration files and the migration history.
+It does not look at the tables: a table changed outside its migrations
+is what ``check --drift`` reports (see `Drift detection`_). The files
+still run when ``migrate`` is called, so a plan is not a recording of
+the changes themselves; a migration that reads the table and decides
+what to do can act differently from one run to the next.
 
 Checking in CI
 --------------

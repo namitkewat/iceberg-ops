@@ -174,6 +174,10 @@ Set ``ICEBERG_OPS_APPLIED_BY`` to choose what the history records as the
 author of a run (default ``<user>@<host>``), for example the name of the
 pipeline job.
 
+``plan --out FILE`` saves the plan, and ``migrate --plan FILE`` applies
+that file only if nothing changed since it was made (see "Review a
+plan, then apply it" in :doc:`schema_migrations`).
+
 ``--target`` takes a migration version with or without leading zeros
 (``2`` means ``0002``); ``rollback --target 0`` rolls back every
 applied migration. ``rollback`` undoes one migration by default;

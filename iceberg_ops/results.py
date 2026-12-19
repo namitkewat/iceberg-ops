@@ -20,7 +20,9 @@ Public API
     failed, out of order, missing files).
 
 ``PlanResult``, ``MigrateResult``, ``RollbackResult``, ``StampResult``
-    Returned by the command of the same name.
+    Returned by the command of the same name. A ``PlanResult`` can be
+    saved to a file and handed to ``migrate()`` later, which then
+    applies it only if nothing changed in between.
 
 ``RepairResult``
     Returned by ``repair()``: the claims released and the checksums
@@ -42,6 +44,10 @@ Public API
     Raised by ``migrate()`` before anything runs when a pending
     migration declares itself destructive and was not allowed.
 
+``PlanChangedError``
+    Raised by ``migrate()`` before anything runs when it is given a
+    saved plan that no longer describes what it would do.
+
 Usage
 -----
 ::
@@ -53,10 +59,15 @@ Usage
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "PLAN_FORMAT",
     "DestructiveMigrationError",
     "DriftResult",
     "HistoryRecord",
@@ -64,6 +75,7 @@ __all__ = [
     "MigrateResult",
     "MigrationFailedError",
     "MigrationState",
+    "PlanChangedError",
     "PlanResult",
     "RepairResult",
     "RollbackResult",
@@ -71,6 +83,9 @@ __all__ = [
     "StatusResult",
     "TableDrift",
 ]
+
+PLAN_FORMAT = 1
+"""Format number written into a saved plan file (see ``PlanResult.save``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,11 +249,27 @@ class PlanResult:
         The normalised target version, or ``None`` for "all".
     pending : tuple of MigrationState
         The migrations that would be applied, in order.
+    applied : tuple of str
+        The versions that were applied when the plan was made, sorted.
+    checksums : dict of str to str
+        The checksum of each pending migration file, by version.
+
+    Notes
+    -----
+    A plan can be reviewed now and applied later: :meth:`save` writes
+    it to a file, :meth:`load` reads it back, and
+    ``MigrationRunner.migrate(plan=...)`` applies it only when the
+    namespace still has the same applied versions and the same pending
+    migration files, byte for byte (see :meth:`differences`). The plan
+    pins the migration files and the migration history; it does not
+    look at the tables themselves (``check --drift`` does).
     """
 
     namespace: str
     target: str | None
     pending: tuple[MigrationState, ...]
+    applied: tuple[str, ...] = ()
+    checksums: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """
@@ -247,13 +278,163 @@ class PlanResult:
         Returns
         -------
         dict
-            ``namespace``, ``target`` and ``pending`` (a list of dicts).
+            ``namespace``, ``target``, ``pending`` (a list of dicts),
+            ``applied`` (a list of versions) and ``checksums``.
         """
         return {
             "namespace": self.namespace,
             "target": self.target,
             "pending": [m.to_dict() for m in self.pending],
+            "applied": list(self.applied),
+            "checksums": dict(self.checksums),
         }
+
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """
+        Write the plan to *path* as JSON, for a later ``migrate(plan=...)``.
+
+        The file holds the namespace, the target, the applied versions
+        and, per pending migration, its version, description, risk and
+        file checksum. It holds no credentials and no table data. An
+        existing file is replaced.
+
+        Parameters
+        ----------
+        path : str or os.PathLike
+            Where to write the plan.
+
+        Raises
+        ------
+        OSError
+            If the file cannot be written.
+        """
+        from iceberg_ops import __version__
+
+        document = {
+            "format": PLAN_FORMAT,
+            "tool_version": __version__,
+            "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "namespace": self.namespace,
+            "target": self.target,
+            "applied": list(self.applied),
+            "pending": [
+                {
+                    "version": m.version,
+                    "description": m.description,
+                    "risk": m.risk,
+                    "checksum": self.checksums.get(m.version),
+                }
+                for m in self.pending
+            ],
+        }
+        text = json.dumps(document, indent=2) + "\n"
+        Path(path).write_text(text, encoding="utf-8", newline="\n")
+
+    @classmethod
+    def load(cls, path: str | os.PathLike[str]) -> PlanResult:
+        """
+        Read a plan written by :meth:`save`.
+
+        Parameters
+        ----------
+        path : str or os.PathLike
+            The plan file.
+
+        Returns
+        -------
+        PlanResult
+            The saved plan.
+
+        Raises
+        ------
+        OSError
+            If the file cannot be read.
+        ValueError
+            If the file is not a plan, was written in a newer plan
+            format, or lacks a checksum for a pending migration.
+        """
+        try:
+            document = json.loads(Path(path).read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{os.fspath(path)} is not a saved plan: {exc}") from None
+        if not isinstance(document, dict) or "format" not in document:
+            raise ValueError(f"{os.fspath(path)} is not a saved plan.")
+        if document["format"] != PLAN_FORMAT:
+            raise ValueError(
+                f"{os.fspath(path)} has plan format {document['format']!r}; this version "
+                f"of iceberg-ops reads format {PLAN_FORMAT}. Make the plan again."
+            )
+        try:
+            namespace = document["namespace"]
+            target = document["target"]
+            applied = document["applied"]
+            entries = [
+                (e["version"], e["description"], e.get("risk"), e["checksum"])
+                for e in document["pending"]
+            ]
+        except (KeyError, TypeError) as exc:
+            raise ValueError(f"{os.fspath(path)} is not a complete saved plan: {exc!r}") from None
+        strings = [namespace, *applied, *(v for entry in entries for v in (entry[0], entry[3]))]
+        if not all(isinstance(value, str) and value for value in strings) or not (
+            target is None or isinstance(target, str)
+        ):
+            raise ValueError(
+                f"{os.fspath(path)} is not a complete saved plan: the namespace, each "
+                "version and each checksum must be a non-empty string."
+            )
+        return cls(
+            namespace=namespace,
+            target=target,
+            pending=tuple(
+                MigrationState(version=v, description=str(d), status="pending", risk=r)
+                for v, d, r, _ in entries
+            ),
+            applied=tuple(sorted(applied)),
+            checksums={v: c for v, _, _, c in entries},
+        )
+
+    def differences(self, current: PlanResult) -> list[str]:
+        """
+        List what changed between this plan and *current*.
+
+        Parameters
+        ----------
+        current : PlanResult
+            A plan made now, for the same namespace and target.
+
+        Returns
+        -------
+        list of str
+            One sentence per difference: a version applied or no longer
+            applied since this plan was made, a pending migration this
+            plan does not have, one it has that is gone, and one whose
+            file was edited. Empty when applying *current* does exactly
+            what this plan says.
+        """
+        found: list[str] = []
+        was_applied, now_applied = set(self.applied), set(current.applied)
+        found.extend(
+            f"{version} has been applied since the plan was made"
+            for version in sorted(now_applied - was_applied)
+        )
+        found.extend(
+            f"{version} was applied when the plan was made and no longer is"
+            for version in sorted(was_applied - now_applied)
+        )
+        planned = [m.version for m in self.pending]
+        pending_now = [m.version for m in current.pending]
+        found.extend(
+            f"{version} is pending but not in the plan"
+            for version in pending_now
+            if version not in planned and version not in was_applied
+        )
+        for version in planned:
+            if version not in pending_now:
+                if version not in now_applied:
+                    found.append(f"{version} is in the plan but its migration file is gone")
+            elif self.checksums.get(version) != current.checksums.get(version):
+                found.append(f"the file of {version} was edited after the plan was made")
+        return found
 
 
 @dataclass(frozen=True, slots=True)
@@ -613,6 +794,30 @@ class MigrationFailedError(RuntimeError):
         super().__init__(message)
         self.version = version
         self.applied = applied
+
+
+class PlanChangedError(RuntimeError):
+    """
+    Raised by ``migrate()`` when a saved plan no longer matches.
+
+    Raised before any migration of the run is claimed or run.
+
+    Parameters
+    ----------
+    message : str
+        The error message.
+    differences : tuple of str
+        What changed since the plan was made.
+
+    Attributes
+    ----------
+    differences : tuple of str
+        One sentence per difference (see ``PlanResult.differences``).
+    """
+
+    def __init__(self, message: str, *, differences: tuple[str, ...]) -> None:
+        super().__init__(message)
+        self.differences = differences
 
 
 class DestructiveMigrationError(RuntimeError):

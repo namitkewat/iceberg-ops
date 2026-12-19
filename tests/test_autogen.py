@@ -1454,22 +1454,37 @@ class TestArrowTargets:
         ops = schema_diff_to_ops(current=tbl.schema(), target=target)
         assert [(op.kind, op.args["name"]) for op in ops] == [("add_column", "email")]
 
-    def test_new_struct_column_in_arrow_target_raises(self, memory_catalog) -> None:
+    def test_new_struct_column_in_arrow_target_is_added(self, memory_catalog) -> None:
         tbl = self._make(memory_catalog)
         target = (
             tbl.schema()
             .as_arrow()
             .append(pa.field("geo", pa.struct([pa.field("lat", pa.float64())])))
         )
-        with pytest.raises(ValueError, match="Nested column 'geo'"):
-            schema_diff_to_ops(current=tbl.schema(), target=target)
+        ops = schema_diff_to_ops(current=tbl.schema(), target=target)
+        assert [(op.kind, op.args["name"]) for op in ops] == [("add_column", "geo")]
+        geo = ops[0].args["iceberg_type"]
+        assert isinstance(geo, ice_types.StructType)
+        assert [(f.name, f.field_type, f.required) for f in geo.fields] == [
+            ("lat", ice_types.DoubleType(), False)
+        ]
+        # Fresh ids sit above every id the table uses, nested ones included.
+        assert geo.fields[0].field_id > tbl.schema().highest_field_id
 
-    def test_primitive_column_turned_nested_raises(self, memory_catalog) -> None:
+    def test_primitive_column_turned_nested_is_blocked(self, memory_catalog) -> None:
         tbl = self._make(memory_catalog)
         arrow = tbl.schema().as_arrow()
         idx = arrow.get_field_index("hash")
         target = arrow.set(idx, pa.field("hash", pa.list_(pa.string())))
-        with pytest.raises(ValueError, match="changes to a nested type"):
+        ops = schema_diff_to_ops(current=tbl.schema(), target=target)
+        assert [(op.kind, op.args["name"]) for op in ops] == [("type_change", "hash")]
+        upgrade_reasons, _ = _blocking_reasons(ops)
+        assert "nested type change" in upgrade_reasons[0]
+
+    def test_unmappable_nested_arrow_type_raises(self, memory_catalog) -> None:
+        tbl = self._make(memory_catalog)
+        target = tbl.schema().as_arrow().append(pa.field("n", pa.list_(pa.uint8())))
+        with pytest.raises(ValueError, match="Cannot map Arrow type"):
             schema_diff_to_ops(current=tbl.schema(), target=target)
 
 
@@ -1834,21 +1849,32 @@ class TestNestedContractColumns:
         memory_catalog.create_namespace("ns")
         tbl = memory_catalog.create_table("ns.t", schema=_addr_schema())
         contract = self._contract(
-            # Field id 99 and a nested doc: neither is part of the comparison.
-            ice_types.NestedField(99, "city", ice_types.StringType(), required=False, doc="town")
+            # Field id 99 is a placeholder: fields are matched by name.
+            ice_types.NestedField(99, "city", ice_types.StringType(), required=False)
         )
         assert contract.validate(tbl) == []
         assert schema_diff_to_ops(current=tbl.schema(), target=contract) == []
 
-    def test_real_nested_difference_is_still_reported(self) -> None:
+    def test_nested_doc_in_a_contract_is_written(self, memory_catalog) -> None:
+        """A doc the contract sets on a nested field is a change, as it is at the top level."""
+        memory_catalog.create_namespace("ns")
+        tbl = memory_catalog.create_table("ns.t", schema=_addr_schema())
+        contract = self._contract(
+            ice_types.NestedField(99, "city", ice_types.StringType(), required=False, doc="town")
+        )
+        ops = schema_diff_to_ops(current=tbl.schema(), target=contract)
+        assert [(op.kind, op.args["name"], op.args["doc"]) for op in ops] == [
+            ("set_doc", "addr.city", "town")
+        ]
+
+    def test_new_nested_field_is_added_by_its_path(self) -> None:
         contract = self._contract(
             ice_types.NestedField(99, "city", ice_types.StringType(), required=False),
             ice_types.NestedField(100, "zip", ice_types.StringType(), required=False),
         )
         ops = schema_diff_to_ops(current=_addr_schema(), target=contract)
-        assert [(op.kind, op.args["name"]) for op in ops] == [("type_change", "addr")]
-        upgrade_reasons, _ = _blocking_reasons(ops)
-        assert len(upgrade_reasons) == 1
+        assert [(op.kind, op.args["name"]) for op in ops] == [("add_column", "addr.zip")]
+        assert _blocking_reasons(ops) == ([], [])
 
 
 class TestDottedNames:

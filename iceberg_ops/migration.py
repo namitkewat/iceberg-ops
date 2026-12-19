@@ -604,6 +604,46 @@ class MigrationContext:
             upd.make_column_optional(column_name)
         logger.info("Made column '%s' of '%s' optional.", column_name, self.qualified(identifier))
 
+    def set_column_doc(self, identifier: str, column_name: str, doc: str) -> None:
+        """
+        Set the description of a column, whatever its type.
+
+        Idempotent: a column that already has this doc is left alone. A
+        metadata-only change. Unlike :meth:`enforce_column`, the
+        column's type is not stated, so this also works for a struct,
+        list or map column whose fields are changing in the same
+        migration.
+
+        Parameters
+        ----------
+        identifier : str
+            Table name — relative or qualified.
+        column_name : str
+            Name of the column. Dotted paths target nested struct
+            fields.
+        doc : str
+            The description. An empty string clears it.
+
+        Raises
+        ------
+        NoSuchTableError
+            If the table does not exist.
+        ValueError
+            If the column does not exist.
+        """
+        table = self.load_table(identifier)
+        field = table.schema().find_field(column_name)
+        if (field.doc or "") == doc:
+            logger.debug(
+                "Column '%s' of '%s' already has this doc.",
+                column_name,
+                self.qualified(identifier),
+            )
+            return
+        with table.update_schema() as upd:
+            upd.update_column(column_name, doc=doc)
+        logger.info("Set the doc of column '%s' of '%s'.", column_name, self.qualified(identifier))
+
     def set_identifier_fields(self, identifier: str, *column_names: str) -> None:
         """
         Declare the columns that identify a row of the table.
