@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-19
+
+Autogenerate now works inside struct, list and map columns, and a plan
+can be saved, reviewed and then applied only if nothing changed in
+between. The migrations are also tested against a real REST catalog
+server. Upgrading needs no action. If you autogenerate from a schema
+contract that has struct columns, read "Changed" first: a field the
+contract's struct leaves out is now dropped.
+
 ### Added
 
 - Autogenerate compares struct, list and map columns field by field,
@@ -917,7 +926,8 @@ Maintenance:
 - On Windows, write a local warehouse in `.pyiceberg.yaml` as
   `file://C:/path`; PyArrow rejects the `file:///C:/path` form.
 
-[Unreleased]: https://github.com/namitkewat/iceberg-ops/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/namitkewat/iceberg-ops/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/namitkewat/iceberg-ops/releases/tag/v0.6.0
 [0.5.0]: https://github.com/namitkewat/iceberg-ops/releases/tag/v0.5.0
 [0.4.0]: https://github.com/namitkewat/iceberg-ops/releases/tag/v0.4.0
 [0.3.0]: https://github.com/namitkewat/iceberg-ops/releases/tag/v0.3.0

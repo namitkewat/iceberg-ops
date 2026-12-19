@@ -19,7 +19,7 @@ body:
     id: versions
     attributes:
       label: iceberg-ops, PyIceberg and PyArrow versions
-      placeholder: "iceberg-ops 0.5.0, pyiceberg 0.12.0, pyarrow 26.0.1"
+      placeholder: "iceberg-ops 0.6.0, pyiceberg 0.12.0, pyarrow 26.0.1"
     validations:
       required: true
   - type: dropdown

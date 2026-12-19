@@ -8,7 +8,7 @@ This page describes direction, not commitments. There are no dates; items
 move when they are ready or when users ask for them. To argue for an item,
 or for something missing, open an issue or start a Discussion (Ideas).
 
-## Now (0.5.x): feedback from early users
+## Now (0.6.x): feedback from early users
 
 - Fix what early users and reviewers report, starting with anything that
   can lose data or produce a wrong migration.
@@ -19,14 +19,14 @@ or for something missing, open an issue or start a Discussion (Ideas).
 - Run the experimental Apache Polaris snapshot-expiry executor against a
   live Polaris server.
 
-## Next (0.6): more catalogs, deeper autogenerate
+## Next (0.7): the Polaris executor and the data mover
 
 - A spec-correct Apache Polaris policy executor, after the live smoke run
   above.
 - Data mover: a reader that bounds memory per source file, and a versioned
   checkpoint format.
 
-## Later (0.7+): demand-driven
+## Later (0.8+): demand-driven
 
 - Delegate orphan-file removal, snapshot expiry and compaction to
   PyIceberg's own maintenance APIs as they land (PyIceberg 0.13 and later).
