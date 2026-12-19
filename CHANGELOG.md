@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
+A hardening release for the modules around the migration workflow: the
+data mover, the maintenance helpers and the experimental Apache Polaris
+client. It fixes one way to lose rows when a data migration is resumed,
+and turns several "do not do this" notes in the docs into checks in the
+code. Some of these change behaviour; see Changed. In particular,
+`run-policies` now needs `--yes` for a real run, and snapshot expiry
+counts `min_snapshots` per branch.
+
 ### Added
 
 - `rollback --dry-run` and `stamp --dry-run`
@@ -681,6 +691,7 @@ Maintenance:
 - On Windows, write a local warehouse in `.pyiceberg.yaml` as
   `file://C:/path`; PyArrow rejects the `file:///C:/path` form.
 
-[Unreleased]: https://github.com/namitkewat/iceberg-ops/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/namitkewat/iceberg-ops/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/namitkewat/iceberg-ops/releases/tag/v0.3.0
 [0.2.0]: https://github.com/namitkewat/iceberg-ops/releases/tag/v0.2.0
 [0.1.0]: https://github.com/namitkewat/iceberg-ops/releases/tag/v0.1.0

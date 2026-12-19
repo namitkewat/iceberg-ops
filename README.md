@@ -299,7 +299,7 @@ PyIceberg issues that affect iceberg-ops are on the
 ## Stability
 
 iceberg-ops is Alpha software (Development Status 3). Until 1.0, any
-minor release (0.3, 0.4, ...) may change the Python API, CLI options and
+minor release (0.4, 0.5, ...) may change the Python API, CLI options and
 the history-table or checkpoint layouts; breaking changes are listed in
 the changelog.
 

@@ -1,7 +1,7 @@
 Compatibility and limits
 ========================
 
-This page collects what iceberg-ops 0.2 supports, what it has been
+This page collects what iceberg-ops 0.3 supports, what it has been
 tested with, and where its boundaries are. The guides link here instead
 of repeating the details.
 
