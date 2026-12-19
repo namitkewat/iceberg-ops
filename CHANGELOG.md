@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
+A correctness release for the migration workflow. It fixes several ways
+autogenerate and the schema helpers could produce a wrong migration, or
+one that could not be run again after a partial failure. Some of the
+fixes change behaviour; they are listed first under Changed. In
+particular, check calls to `enforce_rename` that rely on archival, and
+PyArrow date and time types passed to the column helpers or used in a
+schema target.
+
 ### Added
 
 - Project logo. The docs show it in the sidebar, in a light and a dark
@@ -605,5 +615,6 @@ Maintenance:
 - On Windows, write a local warehouse in `.pyiceberg.yaml` as
   `file://C:/path`; PyArrow rejects the `file:///C:/path` form.
 
-[Unreleased]: https://github.com/namitkewat/iceberg-ops/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/namitkewat/iceberg-ops/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/namitkewat/iceberg-ops/releases/tag/v0.2.0
 [0.1.0]: https://github.com/namitkewat/iceberg-ops/releases/tag/v0.1.0
