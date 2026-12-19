@@ -14,7 +14,7 @@ body:
     attributes:
       label: iceberg-ops version
       description: Output of `iceberg-ops --version`
-      placeholder: "iceberg-ops 0.4.0"
+      placeholder: "iceberg-ops 0.5.0"
     validations:
       required: true
   - type: input
