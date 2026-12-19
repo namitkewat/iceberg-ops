@@ -130,6 +130,7 @@ from typing import TYPE_CHECKING, Any
 
 from pyiceberg.exceptions import CommitFailedException, ValidationException
 
+from iceberg_ops.drift import TableStateStore, describe_table, diff_descriptions
 from iceberg_ops.history import (
     DEFAULT_META_NAMESPACE,
     Claim,
@@ -139,6 +140,7 @@ from iceberg_ops.history import (
 from iceberg_ops.migration import RISK_LEVELS, BaseMigration, MigrationContext
 from iceberg_ops.results import (
     DestructiveMigrationError,
+    DriftResult,
     HistoryRecord,
     HistoryResult,
     MigrateResult,
@@ -149,6 +151,7 @@ from iceberg_ops.results import (
     RollbackResult,
     StampResult,
     StatusResult,
+    TableDrift,
 )
 from iceberg_ops.scaffolding import namespace_subdir
 
@@ -315,6 +318,7 @@ class MigrationRunner:
         self._history = MigrationHistory(
             catalog, meta_namespace=meta_namespace, applied_by=applied_by
         )
+        self._states = TableStateStore(catalog, meta_namespace=meta_namespace)
         # Checksum of every discovered migration file, by version;
         # refreshed by each discovery.
         self._checksums: dict[str, str] = {}
@@ -614,6 +618,34 @@ class MigrationRunner:
                 claim.version,
                 rec_exc,
             )
+
+    def _record_states(self, ctx: MigrationContext) -> None:
+        """
+        Record what the tables a migration touched look like now.
+
+        Called once the migration's result is in the history. The record
+        is what :meth:`drift` compares against later. It is best effort:
+        a failure is logged and never fails the migration, because the
+        migration itself is already done and recorded.
+        """
+        from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+
+        for name in sorted(ctx.touched_tables):
+            try:
+                try:
+                    table = self._catalog.load_table(name)
+                except (NoSuchTableError, NoSuchNamespaceError):
+                    self._states.forget(self._namespace, name)
+                    continue
+                self._states.record(self._namespace, name, describe_table(table), ctx.version)
+            except Exception as exc:
+                logger.warning(
+                    "Could not record the state of %s after migration %s (%s); "
+                    "`check --drift` will compare it with its previous record.",
+                    name,
+                    ctx.version,
+                    exc,
+                )
 
     def _warn_about_edits(self, all_migs: list[BaseMigration]) -> None:
         """Warn about applied versions whose file changed since it was applied."""
@@ -1025,15 +1057,18 @@ class MigrationRunner:
             # Recorded as applied: nothing below may record "failed".
             applied_by_us.add(mig.version)
             applied_states.append(self._state(mig, "applied"))
-            self._verify_no_concurrent_modification(baseline, applied_by_us)
             try:
-                mig.post_upgrade(ctx)
-            except Exception as post_err:
-                logger.warning(
-                    "Post-upgrade hook failed for %s: %s",
-                    mig.version,
-                    post_err,
-                )
+                self._verify_no_concurrent_modification(baseline, applied_by_us)
+                try:
+                    mig.post_upgrade(ctx)
+                except Exception as post_err:
+                    logger.warning(
+                        "Post-upgrade hook failed for %s: %s",
+                        mig.version,
+                        post_err,
+                    )
+            finally:
+                self._record_states(ctx)
             self._say(f"  [ok] {mig.version} applied.")
 
         self._say(f"\n  Done. Applied {len(pending)} migration(s) to [{self._namespace}].")
@@ -1183,18 +1218,21 @@ class MigrationRunner:
             # Recorded as rolled back: later errors propagate unchanged.
             rolled_back_by_us.add(version)
             undone.append(self._state(mig, "rolled_back"))
-            self._verify_no_concurrent_modification(
-                baseline - rolled_back_by_us,
-                set(),
-            )
             try:
-                mig.post_downgrade(ctx)
-            except Exception as post_err:
-                logger.warning(
-                    "Post-downgrade hook failed for %s: %s",
-                    mig.version,
-                    post_err,
+                self._verify_no_concurrent_modification(
+                    baseline - rolled_back_by_us,
+                    set(),
                 )
+                try:
+                    mig.post_downgrade(ctx)
+                except Exception as post_err:
+                    logger.warning(
+                        "Post-downgrade hook failed for %s: %s",
+                        mig.version,
+                        post_err,
+                    )
+            finally:
+                self._record_states(ctx)
             self._say(f"  [ok] {mig.version} rolled back.")
 
         self._say(f"\n  Done. Rolled back {len(to_undo)} migration(s) from [{self._namespace}].")
@@ -1296,12 +1334,83 @@ class MigrationRunner:
         self._say(f"\n  Done. Stamped {len(to_stamp)} migration(s) for [{self._namespace}].")
         return StampResult(namespace=self._namespace, stamped=tuple(stamped))
 
+    def drift(self) -> DriftResult:
+        """
+        Compare every table with a recorded state against the catalog.
+
+        The runner records what a table looks like (columns, identifier
+        fields, partition spec, sort order, format version) each time a
+        migration that touched it succeeds. This reports the tables
+        that no longer match their record: changed by hand, by another
+        tool, or by a migration edited after it ran. Docs and
+        properties are not compared. Writes nothing and imports no
+        migration file.
+
+        Returns
+        -------
+        DriftResult
+            One entry per recorded table, with its differences. Tables
+            no migration has touched since this was introduced have no
+            record and are not listed.
+        """
+        found = self._compare_states()
+        result = DriftResult(namespace=self._namespace, tables=tuple(found))
+
+        self._say(f"\nDrift  (namespace: {self._namespace})")
+        self._say("=" * 72)
+        if not found:
+            self._say("  (no table state recorded yet)")
+        for item in found:
+            since = f"as of {item.version}" if item.version else "as recorded"
+            if item.missing:
+                self._say(f"  [DRIFT] {item.table} - the table no longer exists ({since})")
+            elif item.differences:
+                self._say(f"  [DRIFT] {item.table} - differs from its state {since}:")
+                for line in item.differences:
+                    self._say(f"            {line}")
+            else:
+                self._say(f"  [ok   ] {item.table}")
+        self._say()
+        return result
+
+    def _compare_states(self) -> list[TableDrift]:
+        """Compare each recorded table state with the live table."""
+        from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+
+        found: list[TableDrift] = []
+        for record in self._states.get_all(self._namespace):
+            name = record["table_name"]
+            try:
+                table = self._catalog.load_table(name)
+            except (NoSuchTableError, NoSuchNamespaceError):
+                found.append(
+                    TableDrift(
+                        table=name,
+                        version=record["version"],
+                        recorded_at=record["recorded_at"],
+                        missing=True,
+                    )
+                )
+                continue
+            differences = diff_descriptions(record["description"], describe_table(table))
+            found.append(
+                TableDrift(
+                    table=name,
+                    version=record["version"],
+                    recorded_at=record["recorded_at"],
+                    differences=tuple(differences),
+                )
+            )
+        return found
+
     def repair(
         self,
         *,
         release_claims: bool = False,
         checksums: bool = False,
+        accept_drift: bool = False,
         versions: Iterable[str | int] | None = None,
+        tables: Iterable[str] | None = None,
         dry_run: bool = False,
     ) -> RepairResult:
         """
@@ -1324,22 +1433,33 @@ class MigrationRunner:
             For every applied version whose file no longer has the
             recorded checksum, record the file's current checksum, which
             accepts the edit. The migration is not re-run.
+        accept_drift : bool, optional
+            For every table that :meth:`drift` reports, replace the
+            recorded state with the live table's (or drop the record of
+            a table that no longer exists), which accepts the change
+            made outside the migrations.
         versions : iterable of str or int, optional
-            Limit the repair to these versions. Default: every version.
+            Limit *release_claims* and *checksums* to these versions.
+            Default: every version.
+        tables : iterable of str, optional
+            Limit *accept_drift* to these tables (bare names are
+            qualified with the runner's namespace). Default: every
+            drifted table.
         dry_run : bool, optional
             Print what would be repaired and return. Nothing is written.
 
         Returns
         -------
         RepairResult
-            The claims released and the checksums re-recorded (or, with
-            *dry_run*, the ones that would be).
+            The claims released, the checksums re-recorded and the
+            tables whose drift was accepted (or, with *dry_run*, the
+            ones that would be).
 
         Raises
         ------
         ValueError
-            If neither *release_claims* nor *checksums* is set, or a
-            version in *versions* is malformed.
+            If none of *release_claims*, *checksums* and *accept_drift*
+            is set, or a version in *versions* is malformed.
         FileNotFoundError
             If the migrations directory does not exist.
         RuntimeError
@@ -1348,8 +1468,10 @@ class MigrationRunner:
             If another process changed a version's history while it was
             being repaired.
         """
-        if not (release_claims or checksums):
-            raise ValueError("repair needs release_claims=True, checksums=True or both")
+        if not (release_claims or checksums or accept_drift):
+            raise ValueError(
+                "repair needs release_claims=True, checksums=True or accept_drift=True"
+            )
         only = {normalize_version(v) for v in versions} if versions is not None else None
         all_migs = {m.version: m for m in self._discover()}
 
@@ -1401,7 +1523,35 @@ class MigrationRunner:
                 fixed.append(state(record, "applied"))
                 self._say(f"  [checksum] {version} - checksum {verb} re-recorded from the file")
 
-        if not released and not fixed:
+        accepted: list[str] = []
+        if accept_drift:
+            from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+
+            chosen = None
+            if tables is not None:
+                chosen = {t if "." in t else f"{self._namespace}.{t}" for t in tables}
+            for item in self._compare_states():
+                if not item.drifted or (chosen is not None and item.table not in chosen):
+                    continue
+                if not dry_run:
+                    try:
+                        live = self._catalog.load_table(item.table)
+                    except (NoSuchTableError, NoSuchNamespaceError):
+                        self._states.forget(self._namespace, item.table)
+                    else:
+                        self._states.record(
+                            self._namespace, item.table, describe_table(live), item.version
+                        )
+                accepted.append(item.table)
+                if dry_run:
+                    what = "would be accepted"
+                elif item.missing:
+                    what = "record dropped (the table is gone)"
+                else:
+                    what = "live table recorded as the expected state"
+                self._say(f"  [drift] {item.table} - {what}")
+
+        if not released and not fixed and not accepted:
             self._say(f"  [{self._namespace}] Nothing to repair.")
         elif dry_run:
             self._say("\n  Nothing was changed.")
@@ -1409,5 +1559,6 @@ class MigrationRunner:
             namespace=self._namespace,
             released=tuple(released),
             checksums=tuple(fixed),
+            accepted_drift=tuple(accepted),
             dry_run=dry_run,
         )

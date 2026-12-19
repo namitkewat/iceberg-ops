@@ -20,6 +20,7 @@ iceberg_ops/
                    utils.py (snapshot / upsert / time-travel helpers)
   migration.py     BaseMigration and MigrationContext (the migration-file API)
   history.py       MigrationHistory: the Iceberg table with one row per attempt; claims
+  drift.py         table state recorded after each migration; `check --drift` compares it
   runner.py        MigrationRunner: discover, migrate, rollback, stamp, plan, repair
   results.py       result objects the runner commands return; the CLI prints them as JSON
   scaffolding.py   `init` / `revision` file templates
@@ -41,7 +42,7 @@ docs/              Sphinx site; docs/api/*.rst are automodule pages
 
 - `core` depends only on PyIceberg, PyArrow and the standard library. It
   never imports from the rest of the package.
-- `migration`, `history` and `runner` build on `core`. `autogen` builds on
+- `migration`, `history`, `drift` and `runner` build on `core`. `autogen` builds on
   `core` and `migration`. `data_migration` and `maintenance` use PyIceberg
   and `core` only. `polaris.dispatcher` calls into `maintenance`.
 - `cli.py` is the top layer: nothing else imports it, and it is the only

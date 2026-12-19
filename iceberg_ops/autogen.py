@@ -49,6 +49,11 @@ Public API
     Render and write the file to disk (UTF-8, LF line endings). Refuses
     to replace an existing file unless ``overwrite=True``.
 
+:func:`render_baseline_file(*, version, description, table, target_table)` and :func:`write_baseline_revision(...)`
+    A migration that recreates an existing table as it is now, for
+    adopting a table that was created outside iceberg-ops
+    (``revision --baseline``).
+
 Scope
 -----
 - Every name, value and description rendered into a generated file is
@@ -74,7 +79,9 @@ Scope
   front-end (``revision --autogenerate``) reads their target from the
   ``partition_by``, ``sort_by`` and ``properties`` keys of a YAML file
   (:class:`TableLayout`).
-- Nullability and doc changes on existing columns are not emitted yet.
+- A changed doc is written. A required column is made optional only
+  when an ``IcebergSchema`` target says so; a column is never made
+  required, because Iceberg cannot check the existing rows.
 """
 
 from __future__ import annotations
@@ -122,6 +129,8 @@ MigrationOpKind = Literal[
     "set_sort_order",
     "set_property",
     "remove_property",
+    "make_optional",
+    "set_doc",
 ]
 
 
@@ -157,12 +166,13 @@ def op_risk(op: MigrationOp) -> str:
     str
         ``"destructive"`` for a column drop; ``"irreversible"`` for a
         step whose downgrade cannot restore the previous state (a type
-        change, a partition-field removal, a sort-order or property
-        change whose old value is not recorded); ``"safe"`` otherwise.
+        change, a column made optional, a partition-field removal, a
+        sort-order or property change whose old value is not recorded);
+        ``"safe"`` otherwise.
     """
     if op.kind == "delete_column":
         return "destructive"
-    if op.kind in ("type_change", "remove_partition_field"):
+    if op.kind in ("type_change", "remove_partition_field", "make_optional"):
         return "irreversible"
     if op.kind == "set_sort_order" and op.args.get("old_sort_fields") is None:
         return "irreversible"
@@ -226,6 +236,65 @@ def _iceberg_type_to_source(t: ice_types.IcebergType) -> str | None:
     ):
         return None
     return f"ice_types.{src}"
+
+
+def type_to_source(t: ice_types.IcebergType) -> str | None:
+    """
+    Render any Iceberg type, nested ones included, as Python source.
+
+    The source builds the type through the ``ice_types`` alias
+    (``from pyiceberg import types as ice_types``). Field names and docs
+    are written as Python literals. Field ids are kept as they are; a
+    catalog assigns its own when the type is added to a table.
+
+    Parameters
+    ----------
+    t : pyiceberg.types.IcebergType
+        The type to render.
+
+    Returns
+    -------
+    str or None
+        The source, e.g. ``"ice_types.ListType(element_id=3,
+        element=ice_types.StringType(), element_required=False)"``, or
+        ``None`` when the type (or a type nested in it) has no plain
+        constructor form.
+    """
+    if isinstance(t, ice_types.StructType):
+        fields = [_field_to_source(f) for f in t.fields]
+        if any(src is None for src in fields):
+            return None
+        return f"ice_types.StructType({', '.join(str(src) for src in fields)})"
+    if isinstance(t, ice_types.ListType):
+        element = type_to_source(t.element_type)
+        if element is None:
+            return None
+        return (
+            f"ice_types.ListType(element_id={int(t.element_id)}, element={element}, "
+            f"element_required={bool(t.element_required)})"
+        )
+    if isinstance(t, ice_types.MapType):
+        key, value = type_to_source(t.key_type), type_to_source(t.value_type)
+        if key is None or value is None:
+            return None
+        return (
+            f"ice_types.MapType(key_id={int(t.key_id)}, key_type={key}, "
+            f"value_id={int(t.value_id)}, value_type={value}, "
+            f"value_required={bool(t.value_required)})"
+        )
+    return _iceberg_type_to_source(t)
+
+
+def _field_to_source(f: ice_types.NestedField) -> str | None:
+    """Render one schema or struct field as an ``ice_types.NestedField(...)`` call."""
+    type_src = type_to_source(f.field_type)
+    if type_src is None:
+        return None
+    doc = f", doc={f.doc!r}" if f.doc is not None else ""
+    return (
+        f"ice_types.NestedField({int(f.field_id)}, {f.name!r}, {type_src}, "
+        f"required={bool(f.required)}{doc})"
+    )
 
 
 def _align_target_to_current(
@@ -490,12 +559,15 @@ def _ignored_attribute_changes(
     target: pa.Schema | IcebergSchema | SchemaContract,
     rename_hints: dict[str, str] | None = None,
 ) -> list[str]:
-    """Describe nullability / doc differences autogenerate does not emit.
+    """Describe nullability differences autogenerate does not act on.
 
-    Compares ``required`` and ``doc`` for every column present in both
-    schemas (matched by field id, so renames count), and flags new
-    columns the target marks required (they are added as optional).
-    A target doc of ``None`` means "unspecified" and is not reported.
+    An optional column the target marks required stays optional (Iceberg
+    cannot make a column required without checking every row), and a new
+    column the target marks required is added as optional. The other
+    direction is not reported: a required column stays required unless
+    an :class:`IcebergSchema` target marks it optional, which emits a
+    ``make_optional`` op. Columns are matched by field id, so renames
+    count. A changed doc is emitted as an op and is not reported here.
 
     Returns
     -------
@@ -513,15 +585,8 @@ def _ignored_attribute_changes(
             if tf.required:
                 notes.append(f"{tf.name} (new column added as optional, target is required)")
             continue
-        changes: list[str] = []
-        if cf.required != tf.required:
-            old_req = "required" if cf.required else "optional"
-            new_req = "required" if tf.required else "optional"
-            changes.append(f"{old_req} -> {new_req}")
-        if tf.doc is not None and tf.doc != cf.doc:
-            changes.append("doc differs")
-        if changes:
-            notes.append(f"{tf.name} ({', '.join(changes)})")
+        if tf.required and not cf.required:
+            notes.append(f"{tf.name} (optional -> required)")
     return notes
 
 
@@ -631,7 +696,8 @@ def schema_diff_to_ops(
     -------
     list[MigrationOp]
         Ordered list of ops. Order: removed -> renamed -> type-changed
-        -> added; this keeps downstream renders deterministic.
+        -> nullability and docs -> added; this keeps downstream renders
+        deterministic.
 
     Raises
     ------
@@ -652,7 +718,8 @@ def schema_diff_to_ops(
 
     Notes
     -----
-    Op kinds emitted:
+    Op kinds emitted (in this order: deletes, renames, type changes,
+    nullability and docs, adds):
 
     - ``add_column`` - args ``{"name", "iceberg_type", "doc"}``
     - ``rename_column`` - args ``{"old_name", "new_name"}``
@@ -667,10 +734,16 @@ def schema_diff_to_ops(
     emitted so the diff stays visible; the renderer turns it into an
     ``upgrade`` that raises.
 
-    Nullability and doc changes on existing columns are not emitted
-    yet (PyIceberg supports them via ``UpdateSchema.make_column_optional``
-    and ``update_column(doc=...)``). New columns are added as optional,
-    with the target doc when one is set.
+    - ``make_optional`` - args ``{"name"}``, for a required column an
+      :class:`IcebergSchema` target marks optional. Other targets do
+      not make a column optional (a ``pa.Schema`` field is nullable by
+      default, and a contract's ``required`` means "must exist").
+    - ``set_doc`` - args ``{"name", "iceberg_type", "doc", "old_doc"}``,
+      for a column whose target doc is set and differs.
+
+    A column cannot be made required: an optional column the target
+    marks required is left optional, and a new column is added as
+    optional, with the target doc when one is set.
     """
     hints = dict(rename_hints or {})
     target_names = _target_names(target)
@@ -762,6 +835,32 @@ def schema_diff_to_ops(
                         "name": changed.name,
                         "old_iceberg_type": old_type,
                         "new_iceberg_type": new_type,
+                    },
+                )
+            )
+
+    # Nullability and doc of columns that stay. The renames and type
+    # changes above have run by then, so these ops use the target name
+    # and the target type. A target doc of None means "not specified".
+    # Only an IcebergSchema target states nullability on purpose: a
+    # pa.Schema field is nullable unless told otherwise and a contract's
+    # ``required`` means "must exist", so neither makes a column optional.
+    explicit_nullability = isinstance(target, IcebergSchema)
+    for target_field in target_iceberg.fields:
+        existing = current_by_id.get(target_field.field_id)
+        if existing is None:
+            continue
+        if explicit_nullability and existing.required and not target_field.required:
+            ops.append(MigrationOp(kind="make_optional", args={"name": target_field.name}))
+        if target_field.doc is not None and target_field.doc != existing.doc:
+            ops.append(
+                MigrationOp(
+                    kind="set_doc",
+                    args={
+                        "name": target_field.name,
+                        "iceberg_type": target_field.field_type,
+                        "doc": target_field.doc,
+                        "old_doc": existing.doc,
                     },
                 )
             )
@@ -1459,7 +1558,7 @@ def _render_add_column(op: MigrationOp) -> tuple[_Side, _Side]:
     ice_type = op.args["iceberg_type"]
     doc = op.args.get("doc")
     doc_src = f", doc={doc!r}" if doc is not None else ""
-    type_src = _iceberg_type_to_source(ice_type)
+    type_src = type_to_source(ice_type)
     downgrade: _Side = [f"ctx.delete_column_if_exists(target_table, {name!r})"]
     if type_src is None:
         return (
@@ -1609,6 +1708,33 @@ def _render_remove_property(op: MigrationOp) -> tuple[_Side, _Side]:
     return upgrade, [f"ctx.set_table_properties(target_table, {{{key!r}: {old_value!r}}})"]
 
 
+def _render_make_optional(op: MigrationOp) -> tuple[_Side, _Side]:
+    name = op.args["name"]
+    return (
+        [f"ctx.make_column_optional(target_table, {name!r})"],
+        _Blocked(
+            f"make_optional {name!r} cannot be reversed: a column can only become "
+            "required again if no row holds a null, which Iceberg does not check"
+        ),
+    )
+
+
+def _render_set_doc(op: MigrationOp) -> tuple[_Side, _Side]:
+    name = op.args["name"]
+    type_src = type_to_source(op.args["iceberg_type"])
+    # A column that had no doc gets an empty one back: enforce_column
+    # reads doc=None as "leave the doc alone".
+    old_doc = op.args.get("old_doc") or ""
+
+    def call(doc: str) -> str:
+        return f"ctx.enforce_column(target_table, {name!r}, {type_src or '...'}, doc={doc!r})"
+
+    if type_src is None:
+        reason = f"column {name!r}: its type is not auto-renderable; set the doc by hand"
+        return _Blocked(reason, (call(op.args["doc"]),)), _Blocked(reason, (call(old_doc),))
+    return [call(op.args["doc"])], [call(old_doc)]
+
+
 _RENDERERS: dict[str, Callable[[MigrationOp], tuple[_Side, _Side]]] = {
     "add_column": _render_add_column,
     "rename_column": _render_rename_column,
@@ -1619,6 +1745,8 @@ _RENDERERS: dict[str, Callable[[MigrationOp], tuple[_Side, _Side]]] = {
     "set_sort_order": _render_set_sort_order,
     "set_property": _render_set_property,
     "remove_property": _render_remove_property,
+    "make_optional": _render_make_optional,
+    "set_doc": _render_set_doc,
 }
 
 
@@ -1780,7 +1908,9 @@ Migration $version - $doc_description.
      removes every column this migration adds, even in a namespace
      whose table already had it. Review downgrade() before rolling back
      a namespace whose table differed from the one that was diffed.
-   * Nullability and doc changes on existing columns are not emitted.
+   * Nullability is left alone unless the target was an Iceberg
+     schema: a column is never made required, and new columns are
+     added as optional.
    * ``risk`` is worked out from the generated steps. If you edit them,
      keep it true: ``migrate`` asks for ``--allow-destructive`` only
      when it says ``"destructive"``.
@@ -1850,7 +1980,7 @@ def render_migration_file(
     upgrade_body, downgrade_body = render_migration_body(ops, target_table=target_table)
 
     imports: list[str] = []
-    if any(op.kind in {"add_column", "type_change"} for op in ops):
+    if any(op.kind in {"add_column", "type_change", "set_doc"} for op in ops):
         imports.append("from pyiceberg import types as ice_types")
     if any(op.kind == "add_partition_field" for op in ops):
         imports.append("from pyiceberg import transforms")
@@ -1917,7 +2047,206 @@ def write_autogenerated_revision(
         ops=ops,
         target_table=target_table,
     )
-    path = Path(out_path)
+    return _write_new_file(Path(out_path), body, overwrite)
+
+
+# ===========================================================================
+# Baseline: a migration that recreates an existing table
+# ===========================================================================
+
+
+_BASELINE_TEMPLATE = '''\
+"""
+Migration $version - $doc_description.
+
+.. note::
+
+   This baseline was generated by iceberg-ops from the live table
+   ``$source_table``, so that a table created outside iceberg-ops can
+   be managed by migrations from here on. Review it before using it.
+
+   * Where the table already exists, record this migration as applied
+     without running it: ``iceberg-ops stamp --target $version``.
+   * Where the table does not exist, ``migrate`` creates it with the
+     schema, partitioning, sort order and properties below. The catalog
+     assigns its own field ids, so they can differ from the original
+     table's.
+   * downgrade() raises: dropping a table that was adopted is not a
+     rollback. Replace it with ``ctx.drop_table_if_exists(...)`` only
+     if this migration should own the table's whole life.
+"""
+
+from __future__ import annotations
+
+from pyiceberg import types as ice_types
+$imports
+from iceberg_ops.migration import BaseMigration, MigrationContext
+
+
+class Migration(BaseMigration):
+    version = $version_literal
+    description = $description_literal
+    risk = 'safe'
+
+    def upgrade(self, ctx: MigrationContext) -> None:
+$upgrade_body
+
+    def downgrade(self, ctx: MigrationContext) -> None:
+        raise NotImplementedError(
+            "This baseline adopted an existing table; rolling it back does not drop it."
+        )
+'''
+
+
+def _plain_call(source: str) -> bool:
+    """Whether *source* is a ``Name(...)`` call with only literal arguments."""
+    try:
+        node = ast.parse(source, mode="eval").body
+    except SyntaxError:
+        return False
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and all(isinstance(arg, ast.Constant) for arg in node.args)
+        and all(isinstance(kw.value, ast.Constant) for kw in node.keywords)
+    )
+
+
+def render_baseline_file(
+    *,
+    version: str,
+    description: str,
+    table: Any,
+    target_table: str,
+) -> str:
+    """
+    Render a migration that recreates an existing table as it is now.
+
+    The generated ``upgrade()`` is one
+    ``ctx.create_table_if_not_exists(...)`` call carrying the table's
+    schema (nested types, nullability, docs and identifier fields), its
+    partition spec, its sort order and its properties. It does nothing
+    where the table exists, so the migration is normally recorded with
+    ``stamp`` there and only runs in an environment that lacks the
+    table. The generated ``downgrade()`` raises.
+
+    Parameters
+    ----------
+    version : str
+        Four-digit version, e.g. ``"0001"``.
+    description : str
+        Free-text description of the migration.
+    table : pyiceberg.table.Table
+        The live table to describe.
+    target_table : str
+        Table identifier written into the file; prefer a bare name so
+        the migration follows the namespace it runs against.
+
+    Returns
+    -------
+    str
+        Full Python source ready to write to disk.
+
+    Raises
+    ------
+    ValueError
+        If ``version`` is not four digits, or the table has a column
+        type or a partition transform that cannot be written as source.
+
+    Notes
+    -----
+    Column default values are not written (PyIceberg 0.12 cannot create
+    them correctly). A table at a format version other than 2 gets a
+    ``format-version`` property, which PyIceberg reads when it creates
+    the table. The table's location and snapshots are not part of the
+    baseline.
+    """
+    if not re.fullmatch(r"\d{4}", version):
+        raise ValueError(f"version must be four digits, e.g. '0007' (got {version!r}).")
+    schema = table.schema()
+
+    lines = [f"target_table = {target_table!r}", "", "ctx.create_table_if_not_exists("]
+    lines += ["    target_table,", "    Schema("]
+    for column in schema.fields:
+        source = _field_to_source(column)
+        if source is None:
+            raise ValueError(
+                f"column {column.name!r}: type {column.field_type} cannot be written as "
+                "source; write this baseline by hand."
+            )
+        lines.append(f"        {source},")
+    if schema.identifier_field_ids:
+        ids = ", ".join(str(int(i)) for i in schema.identifier_field_ids)
+        lines.append(f"        identifier_field_ids=[{ids}],")
+    lines.append("    ),")
+
+    imports = ["from pyiceberg.schema import Schema"]
+    uses_transforms = False
+
+    def transform_source(transform: Any, where: str) -> str:
+        if not _plain_call(repr(transform)) or type(transform).__name__ == "UnknownTransform":
+            raise ValueError(
+                f"{where}: transform {transform} cannot be written as source; "
+                "write this baseline by hand."
+            )
+        return _transform_to_source(transform)
+
+    partition_fields = [
+        f for f in table.spec().fields if not isinstance(f.transform, VoidTransform)
+    ]
+    if partition_fields:
+        uses_transforms = True
+        imports.append("from pyiceberg.partitioning import PartitionField, PartitionSpec")
+        lines.append("    partition_spec=PartitionSpec(")
+        for pf in partition_fields:
+            transform = transform_source(pf.transform, f"partition field {pf.name!r}")
+            lines.append(
+                f"        PartitionField(source_id={int(pf.source_id)}, "
+                f"field_id={int(pf.field_id)}, transform={transform}, name={pf.name!r}),"
+            )
+        lines.append("    ),")
+
+    sort_fields = list(table.sort_order().fields)
+    if sort_fields:
+        uses_transforms = True
+        imports.append(
+            "from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder"
+        )
+        lines.append("    sort_order=SortOrder(")
+        for sf in sort_fields:
+            transform = transform_source(sf.transform, "sort order")
+            direction = "ASC" if sf.direction == SortDirection.ASC else "DESC"
+            nulls = "NULLS_FIRST" if sf.null_order == NullOrder.NULLS_FIRST else "NULLS_LAST"
+            lines.append(
+                f"        SortField(source_id={int(sf.source_id)}, transform={transform}, "
+                f"direction=SortDirection.{direction}, null_order=NullOrder.{nulls}),"
+            )
+        lines.append("    ),")
+
+    properties = {str(key): str(value) for key, value in table.properties.items()}
+    if table.format_version != 2:
+        properties["format-version"] = str(int(table.format_version))
+    if properties:
+        lines.append("    properties={")
+        lines += [f"        {key!r}: {properties[key]!r}," for key in sorted(properties)]
+        lines.append("    },")
+    lines.append(")")
+
+    if uses_transforms:
+        imports.insert(0, "from pyiceberg import transforms")
+    return Template(_BASELINE_TEMPLATE).substitute(
+        version=version,
+        doc_description=_docstring_text(description),
+        source_table=_docstring_text(".".join(table.name())),
+        version_literal=repr(version),
+        description_literal=repr(description),
+        imports="\n".join(imports),
+        upgrade_body=_indent_block(lines),
+    )
+
+
+def _write_new_file(path: Path, body: str, overwrite: bool) -> str:
+    """Write *body* to *path* as UTF-8 with LF line endings; return the absolute path."""
     if overwrite:
         path.write_text(body, encoding="utf-8", newline="\n")
         return str(path.resolve())
@@ -1931,6 +2260,55 @@ def write_autogenerated_revision(
             f"{path} already exists; pass overwrite=True to replace it (hand edits are lost)."
         ) from None
     return str(path.resolve())
+
+
+def write_baseline_revision(
+    *,
+    version: str,
+    description: str,
+    table: Any,
+    target_table: str,
+    out_path: str | Path,
+    overwrite: bool = False,
+) -> str:
+    """
+    Render a baseline migration for *table* and write it to *out_path*.
+
+    The file is written as UTF-8 with LF line endings on every platform.
+    See :func:`render_baseline_file` for what the migration contains.
+
+    Parameters
+    ----------
+    version : str
+        Four-digit version, e.g. ``"0001"``.
+    description : str
+        Free-text description of the migration.
+    table : pyiceberg.table.Table
+        The live table to describe.
+    target_table : str
+        Table identifier written into the file; prefer a bare name.
+    out_path : str or pathlib.Path
+        Destination file.
+    overwrite : bool, optional
+        Replace an existing file at *out_path*. Default ``False``.
+
+    Returns
+    -------
+    str
+        The absolute path of the written file.
+
+    Raises
+    ------
+    FileExistsError
+        If *out_path* exists and ``overwrite`` is false.
+    ValueError
+        If the table cannot be written as source (see
+        :func:`render_baseline_file`).
+    """
+    body = render_baseline_file(
+        version=version, description=description, table=table, target_table=target_table
+    )
+    return _write_new_file(Path(out_path), body, overwrite)
 
 
 # ===========================================================================
@@ -1952,9 +2330,8 @@ class RevisionPlan:
         Table columns a non-strict contract does not list; they are
         kept.
     ignored_changes : list of str
-        Differences autogenerate does not act on (nullability and docs
-        of existing columns, and new required columns, which are added
-        as optional).
+        Columns the target marks required that stay, or are added as,
+        optional.
     uncompared_columns : list of str
         Nested columns a ``pa.Schema`` target could not be compared on.
     upgrade_blockers : list of str
@@ -2055,10 +2432,13 @@ __all__ = [
     "op_risk",
     "ops_risk",
     "properties_diff_to_ops",
+    "render_baseline_file",
     "render_migration_body",
     "render_migration_file",
     "schema_diff_to_ops",
     "sort_order_diff_to_ops",
     "spec_diff_to_ops",
+    "type_to_source",
     "write_autogenerated_revision",
+    "write_baseline_revision",
 ]

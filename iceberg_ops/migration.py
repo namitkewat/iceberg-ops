@@ -37,7 +37,7 @@ Conventions
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
@@ -76,12 +76,19 @@ class MigrationContext:
         Version string of the migration currently executing.
     description : str
         Human-readable description of the migration.
+    touched_tables : set of str
+        Fully-qualified names of the tables this context has loaded,
+        created, dropped or renamed so far. The runner reads it after a
+        migration to record what those tables look like (see
+        :mod:`iceberg_ops.drift`). A table changed through
+        ``ctx.catalog`` directly is not in it.
     """
 
     catalog: Catalog
     namespace: str
     version: str
     description: str
+    touched_tables: set[str] = field(default_factory=set, repr=False, compare=False)
 
     # ------------------------------------------------------------------
     # Namespace helpers
@@ -140,7 +147,9 @@ class MigrationContext:
         NoSuchTableError
             If the table does not exist.
         """
-        return self.catalog.load_table(self.qualified(identifier))
+        fqn = self.qualified(identifier)
+        self.touched_tables.add(fqn)
+        return self.catalog.load_table(fqn)
 
     def create_table_if_not_exists(
         self,
@@ -212,6 +221,7 @@ class MigrationContext:
             )
 
         fqn = self.qualified(identifier)
+        self.touched_tables.add(fqn)
         ns = fqn.rsplit(".", 1)[0]  # qualified() always returns a dotted name
 
         try:
@@ -252,6 +262,7 @@ class MigrationContext:
         from pyiceberg.exceptions import NoSuchTableError
 
         fqn = self.qualified(identifier)
+        self.touched_tables.add(fqn)
         try:
             self.catalog.drop_table(fqn)
             logger.info("Dropped table '%s'.", fqn)
@@ -721,6 +732,7 @@ class MigrationContext:
         new = self.qualified(new_identifier)
         if old == new:
             raise ValueError(f"rename_table: {old} is already the table's name")
+        self.touched_tables.update((old, new))
         old_exists = self.catalog.table_exists(old)
         new_exists = self.catalog.table_exists(new)
         if old_exists and new_exists:

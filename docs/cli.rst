@@ -125,7 +125,8 @@ Exit codes
        a missing catalog or ``--namespace``, a missing migrations
        directory, a ``--target`` that names no discovered migration,
        ``rollback --steps`` combined with ``--target``, ``repair``
-       without ``--release-claims`` or ``--checksums``, a source and
+       without ``--release-claims``, ``--checksums`` or
+       ``--accept-drift``, a source and
        destination that are the same table in ``migrate-data``, an
        invalid Polaris token in ``run-policies``, or, for
        ``revision --autogenerate``, a target table that does not exist
@@ -133,8 +134,9 @@ Exit codes
    * - ``3``
      - ``check`` found something: a pending, failed or out-of-order
        migration, an applied version without a migration file, an
-       applied migration file edited since, or a version claimed by a
-       run that has not recorded a result.
+       applied migration file edited since, a version claimed by a
+       run that has not recorded a result, or, with ``--drift``, a
+       table changed outside its migrations.
    * - ``4``
      - ``migrate-data --verify`` reports that source and destination
        differ.
@@ -163,9 +165,10 @@ codes above.
 ``history`` prints one line per attempt (a version that failed and was
 then applied has two), with who ran it; ``status`` shows the current
 state of each version. ``repair`` fixes the history after a run that
-died (``--release-claims``) or an intended edit to an applied migration
-(``--checksums``); it runs no migration. Both are described in
-:doc:`schema_migrations`.
+died (``--release-claims``), an intended edit to an applied migration
+(``--checksums``) or an intended change to a table made outside its
+migrations (``--accept-drift``); it runs no migration. Both are
+described in :doc:`schema_migrations`.
 
 Set ``ICEBERG_OPS_APPLIED_BY`` to choose what the history records as the
 author of a run (default ``<user>@<host>``), for example the name of the

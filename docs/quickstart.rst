@@ -219,15 +219,19 @@ the SQLite and in-memory catalogs are integration-tested; see
 Adopt on an existing deployment
 -------------------------------
 
-If your tables were created out-of-band, ``stamp`` records every
-discovered migration as applied without invoking ``upgrade()``:
+If your tables were created out-of-band, write a baseline migration
+from each live table, then let ``stamp`` record the baselines as applied
+without invoking ``upgrade()``:
 
 .. code-block:: bash
 
+   iceberg-ops --catalog-name prod --namespace sales revision -m "baseline orders" --baseline --target-table orders
    iceberg-ops --catalog-name prod --namespace sales stamp
    iceberg-ops --catalog-name prod --namespace sales stamp --target 0002   # or stop at a version
 
-Later migrations apply normally on top.
+Later migrations apply normally on top, and an environment that does
+not have the tables yet gets them from the baselines. See
+:doc:`autogenerate`.
 
 Where to next
 -------------

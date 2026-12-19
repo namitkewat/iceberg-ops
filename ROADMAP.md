@@ -19,11 +19,12 @@ or for something missing, open an issue or start a Discussion (Ideas).
 - Run the experimental Apache Polaris snapshot-expiry executor against a
   live Polaris server.
 
-## Next (0.5): adopting existing tables, more catalogs
+## Next (0.5): more catalogs, deeper autogenerate
 
-- Autogenerate diffs for nested types and for required / doc changes.
-- Adopt an existing table: generate a baseline migration from a live table,
-  then `stamp` it.
+- Autogenerate diffs for changes inside nested types (a field added to a
+  struct).
+- A saved plan: review what `migrate` will do, then apply it only if
+  nothing changed since.
 - One integration test against a REST catalog.
 - A spec-correct Apache Polaris policy executor, after the live smoke run
   above.

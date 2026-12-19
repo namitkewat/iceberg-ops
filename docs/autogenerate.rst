@@ -101,9 +101,16 @@ What each op renders to:
      - ``upgrade()``
      - ``downgrade()``
    * - ``add_column``
-     - ``ctx.enforce_column(...)`` with the new type (and the target
-       doc, if any)
+     - ``ctx.enforce_column(...)`` with the new type, struct, list and
+       map types included (and the target doc, if any)
      - ``ctx.delete_column_if_exists(...)``
+   * - ``set_doc``
+     - ``ctx.enforce_column(...)`` with the column's type and the new
+       doc
+     - the same call with the old doc (an empty doc if there was none)
+   * - ``make_optional``
+     - ``ctx.make_column_optional(...)``
+     - raises (Iceberg cannot check that no row holds a null)
    * - ``rename_column``
      - ``ctx.enforce_rename(old, new)``
      - ``ctx.enforce_rename(new, old)``
@@ -208,8 +215,47 @@ Plain ``iceberg-ops revision`` errors when any autogen flag is set
 without ``--autogenerate`` so misuse is caught early. After writing the
 file, the command lists the steps that make ``upgrade()`` or
 ``downgrade()`` raise, the table columns a non-strict contract kept,
-and nullability or doc differences it did not change. An invalid
-contract or a bad hint exits 2 without writing a file.
+and the columns the target marks required that stay optional. An
+invalid contract or a bad hint exits 2 without writing a file.
+
+Adopting an existing table
+--------------------------
+
+A table that was created outside iceberg-ops has no migration that
+creates it. ``revision --baseline`` writes one from the live table:
+
+.. code-block:: bash
+
+   iceberg-ops --catalog-name prod --namespace sales \
+     revision -m "baseline orders" --baseline --target-table orders
+   iceberg-ops --catalog-name prod --namespace sales stamp --target 0001
+
+The generated ``upgrade()`` is a single
+``ctx.create_table_if_not_exists(...)`` call with the table's schema
+(nested types, nullability, docs, identifier fields), partition spec,
+sort order and properties. ``stamp`` then records it as applied where
+the table already exists, without running it. From there the table is
+managed like any other: the next ``revision --autogenerate`` diffs
+against it, and in an environment that does not have the table yet,
+``migrate`` creates it from the baseline.
+
+What to know:
+
+* The generated ``downgrade()`` raises. Rolling back the baseline of an
+  adopted table must not drop the table; change it to
+  ``ctx.drop_table_if_exists(...)`` only if you want that.
+* A catalog assigns its own field ids when it creates a table, so a
+  table created from the baseline can have other ids than the original.
+  Names, types and layout are the same.
+* Column default values, the table location and the table's snapshots
+  are not part of the baseline. Review the properties: they are the
+  table's own, and some may only make sense in the environment they
+  came from.
+* One baseline describes one table. Run the command once per table;
+  ``stamp`` without ``--target`` then records them all.
+
+From Python, ``write_baseline_revision(version=..., description=...,
+table=..., target_table=..., out_path=...)`` writes the same file.
 
 Partitioning, sort order and properties
 ---------------------------------------
@@ -329,25 +375,28 @@ Limitations
   Python) -- the differ has no other way to disambiguate a rename from
   a drop + add.
 * Steps that cannot run as generated (a type change that is not a
-  promotion, nested types) or cannot be reversed (column drop, type
-  widening, partition-field removal, replacing a sort order that could
-  not be recorded, property removal without a recorded old value) make
-  the affected method raise
+  promotion, a change inside a nested type) or cannot be reversed
+  (column drop, type widening, a column made optional, partition-field
+  removal, replacing a sort order that could not be recorded, property
+  removal without a recorded old value) make the affected method raise
   ``NotImplementedError`` before any step runs. The generated calls
   stay in the file as comments for manual completion.
 * Type changes are one-way. Only ``int -> long``, ``float -> double``
   and decimal precision widening at the same scale are emitted; the
   generated downgrade of a type change always raises.
-* Nested types (``Struct`` / ``List`` / ``Map``) are not rendered: a
-  nested add or type change blocks the ``upgrade()`` until you write
-  that step by hand. With a ``pa.Schema`` target, nested columns that
-  already exist are not compared (a warning is logged, and the CLI
-  prints one naming them) and a new nested column is rejected with
-  ``ValueError``. A nested column in a ``SchemaContract`` target is
-  compared by structure (names, types and nullability; field IDs and
-  nested docs are ignored), as ``SchemaContract.validate`` does: an
-  equivalent type is unchanged, a different one blocks the
-  ``upgrade()``.
+* Nested types (``Struct`` / ``List`` / ``Map``): a **new** nested
+  column is generated like any other, from a ``SchemaContract`` or
+  ``pyiceberg.schema.Schema`` target. A **change inside** an existing
+  nested column (a field added to a struct, for example) is not: it
+  blocks the ``upgrade()`` until you write that step by hand, with a
+  dotted path such as ``ctx.enforce_column(table, "address.zip", ...)``.
+  With a ``pa.Schema`` target, nested columns that already exist are
+  not compared (a warning is logged, and the CLI prints one naming
+  them) and a new nested column is rejected with ``ValueError``. A
+  nested column in a ``SchemaContract`` target is compared by structure
+  (names, types and nullability; field IDs and nested docs are
+  ignored), as ``SchemaContract.validate`` does: an equivalent type is
+  unchanged, a different one blocks the ``upgrade()``.
 * A ``pa.Schema`` target keeps nanosecond precision:
   ``pa.timestamp("ns")`` means ``timestamp_ns``, which needs a
   format-version-3 table, and adding one to a version 2 table is
@@ -369,9 +418,15 @@ Limitations
   type the table's format version cannot hold.
 * A non-strict contract (the default) keeps table columns it does not
   list; set ``strict: true`` to drop them.
-* Nullability and doc changes on existing columns are reported, not
-  emitted. New columns are added as optional and keep the target's
-  doc.
+* A doc the target sets and the table does not have is written; a
+  target without a doc leaves the table's doc alone. Nullability is
+  conservative. A column is never made required (Iceberg cannot check
+  the rows that exist), so new columns are added as optional and the
+  command lists the columns the target wanted required. A required
+  column is made optional only when a ``pyiceberg.schema.Schema``
+  target says so: a ``pa.Schema`` field is nullable unless told
+  otherwise, and a contract's ``required`` means "the column must
+  exist", so neither is taken as a wish to loosen the column.
 * Each step commits on its own: if a step fails, the earlier steps
   stay applied and the version is recorded as ``failed``.
 * ``spec_diff_to_ops`` rejects a partition field that keeps its name

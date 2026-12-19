@@ -30,6 +30,10 @@ Public API
     Returned by ``history()``: every recorded attempt of the namespace,
     each a ``HistoryRecord``.
 
+``DriftResult``
+    Returned by ``drift()``: each table with a recorded state and how
+    the live table differs from it (``TableDrift``).
+
 ``MigrationFailedError``
     Raised by ``migrate()`` when a migration fails; carries the versions
     applied before the failure.
@@ -54,6 +58,7 @@ from typing import Any
 
 __all__ = [
     "DestructiveMigrationError",
+    "DriftResult",
     "HistoryRecord",
     "HistoryResult",
     "MigrateResult",
@@ -64,6 +69,7 @@ __all__ = [
     "RollbackResult",
     "StampResult",
     "StatusResult",
+    "TableDrift",
 ]
 
 
@@ -377,6 +383,8 @@ class RepairResult:
     checksums : tuple of MigrationState
         Applied versions whose checksum was re-recorded from the
         current file, in order.
+    accepted_drift : tuple of str
+        Tables whose recorded state was replaced by the live table's.
     dry_run : bool
         Whether the run only listed the versions.
     """
@@ -384,6 +392,7 @@ class RepairResult:
     namespace: str
     released: tuple[MigrationState, ...] = ()
     checksums: tuple[MigrationState, ...] = ()
+    accepted_drift: tuple[str, ...] = ()
     dry_run: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -394,13 +403,14 @@ class RepairResult:
         -------
         dict
             ``namespace``, ``dry_run``, ``released`` and ``checksums``
-            (lists of dicts).
+            (lists of dicts) and ``accepted_drift`` (table names).
         """
         return {
             "namespace": self.namespace,
             "dry_run": self.dry_run,
             "released": [m.to_dict() for m in self.released],
             "checksums": [m.to_dict() for m in self.checksums],
+            "accepted_drift": list(self.accepted_drift),
         }
 
 
@@ -491,6 +501,87 @@ class HistoryResult:
         return {
             "namespace": self.namespace,
             "records": [m.to_dict() for m in self.records],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TableDrift:
+    """
+    One table with a recorded state, compared with the live table.
+
+    Attributes
+    ----------
+    table : str
+        Fully-qualified table identifier.
+    version : str or None
+        The migration version that last recorded the table's state.
+    recorded_at : str
+        ISO-8601 UTC time of the record.
+    differences : tuple of str
+        How the live table differs from the record, one line each;
+        empty when it does not.
+    missing : bool
+        ``True`` when the table no longer exists in the catalog.
+    """
+
+    table: str
+    version: str | None
+    recorded_at: str
+    differences: tuple[str, ...] = ()
+    missing: bool = False
+
+    @property
+    def drifted(self) -> bool:
+        """Whether the live table differs from the record or is gone."""
+        return self.missing or bool(self.differences)
+
+    def to_dict(self) -> dict[str, Any]:
+        """
+        Return the comparison as a plain dict.
+
+        Returns
+        -------
+        dict
+            One key per attribute, plus ``drifted``.
+        """
+        return {**asdict(self), "differences": list(self.differences), "drifted": self.drifted}
+
+
+@dataclass(frozen=True, slots=True)
+class DriftResult:
+    """
+    Every recorded table of a namespace, compared with the catalog.
+
+    Attributes
+    ----------
+    namespace : str
+        The namespace the runner manages.
+    tables : tuple of TableDrift
+        One entry per table with a recorded state, ordered by name.
+    """
+
+    namespace: str
+    tables: tuple[TableDrift, ...]
+
+    @property
+    def drifted(self) -> tuple[TableDrift, ...]:
+        """The tables that differ from their record or no longer exist."""
+        return tuple(t for t in self.tables if t.drifted)
+
+    def to_dict(self) -> dict[str, Any]:
+        """
+        Return the result as plain data.
+
+        Returns
+        -------
+        dict
+            ``namespace``, ``tables`` (a list of dicts) and ``drifted``
+            (the names of the tables that drifted).
+        """
+        return {
+            "namespace": self.namespace,
+            "tables": [t.to_dict() for t in self.tables],
+            "drifted": [t.table for t in self.drifted],
         }
 
 

@@ -147,6 +147,11 @@ the table are created by the first write; ``plan``, ``status``,
 release up to 0.3 (one row per version, six columns) is upgraded in
 place by the first write; see :doc:`schema_migrations`.
 
+A second table in the same meta-namespace, ``table_state``, holds what
+each table looked like after the last migration that touched it; ``check
+--drift`` compares it with the live table. It is created the first time
+a migration touches a table.
+
 Keeping history in the catalog means it moves with the data and needs
 no separate database to back up. The Python API can use another
 meta-namespace through ``MigrationRunner(meta_namespace=...)``; the CLI

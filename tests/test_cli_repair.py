@@ -111,7 +111,13 @@ class TestStaleClaim:
         other = json.loads(_run("repair", "--release-claims", "1", json_output=True).output)
         mine = json.loads(_run("repair", "--release-claims", "2", json_output=True).output)
 
-        assert other == {"namespace": "ns", "dry_run": False, "released": [], "checksums": []}
+        assert other == {
+            "namespace": "ns",
+            "dry_run": False,
+            "released": [],
+            "checksums": [],
+            "accepted_drift": [],
+        }
         assert [(m["version"], m["status"]) for m in mine["released"]] == [("0002", "applied")]
         assert mine["released"][0]["applied_by"] == "dead-job"
         # The released rollback left the version applied.
@@ -121,7 +127,10 @@ class TestStaleClaim:
         nothing = _run("repair")
         bad = _run("repair", "--release-claims", "abc")
 
-        assert nothing.exit_code == 2 and "--release-claims, --checksums or both" in nothing.output
+        assert (
+            nothing.exit_code == 2
+            and "--release-claims, --checksums or --accept-drift" in nothing.output
+        )
         assert bad.exit_code == 2 and "Invalid version" in bad.output
 
     def test_nothing_to_repair(self, project: Path) -> None:

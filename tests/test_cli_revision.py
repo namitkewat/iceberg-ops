@@ -209,7 +209,7 @@ class TestContracts:
         result = _revision("--target-schema-yaml", yaml_path, message="tighten id")
         assert result.exit_code == 0, result.output
         assert "with 0 operation(s)" in result.output
-        assert "does not change nullability" in result.output
+        assert "never makes a column required" in result.output
         assert "id (optional -> required)" in result.output
 
     def test_blocked_steps_are_listed(self, project: Path) -> None:

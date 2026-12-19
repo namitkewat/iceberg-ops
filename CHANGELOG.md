@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `revision --baseline --target-table T`: write a migration that
+  recreates an existing table as it is now (schema with nested types,
+  nullability, docs and identifier fields; partition spec; sort order;
+  properties), to adopt a table created outside iceberg-ops. `stamp`
+  then records it as applied where the table exists, and `migrate`
+  creates the table from it elsewhere. Its `downgrade()` raises. From
+  Python: `iceberg_ops.autogen.render_baseline_file()` and
+  `write_baseline_revision()`.
+- Drift detection. After a migration succeeds, the runner records what
+  each table it touched looks like (columns, identifier fields,
+  partition spec, sort order, format version) in a new
+  `_iceberg_ops.table_state` table. `check --drift`
+  (`MigrationRunner.drift()`, returning a `DriftResult`) compares the
+  record with the live table and fails, naming the differences, when a
+  table was changed outside its migrations. `repair --accept-drift`
+  (`--table` to limit it) records the live table as the expected state.
+  Docs and properties are not compared, and a table has a record only
+  once a migration from this release on has touched it. New module
+  `iceberg_ops.drift`.
+- `MigrationContext.touched_tables`: the tables a migration has reached
+  through the context so far.
+- Autogenerate adds struct, list and map columns (they used to make the
+  generated `upgrade()` raise), writes a column doc the target sets
+  (`set_doc`), and makes a required column optional when a
+  `pyiceberg.schema.Schema` target says so (`make_optional`).
+  `iceberg_ops.autogen.type_to_source()` renders any Iceberg type as
+  Python source.
+
+### Changed
+
+- `migrate` and `rollback` make one more small commit per table a
+  migration touches, to `_iceberg_ops.table_state`, after the migration
+  is recorded. A failure there is logged and does not fail the run.
+- `revision --autogenerate` no longer lists doc differences as "not
+  changed": it generates the doc change. It still never makes a column
+  required, and lists the columns the target wanted required.
+
 ## [0.4.0] - 2026-12-19
 
 A release for the migration core. Runs for one namespace now exclude

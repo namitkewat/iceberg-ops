@@ -496,7 +496,8 @@ migration file (see :ref:`migration-trust-model`).
 ``stamp`` records versions as applied without running ``upgrade()``,
 to adopt iceberg-ops on tables that already exist. It does not check
 that the live schema matches what the stamped migrations would have
-produced.
+produced. ``revision --baseline`` writes the migration to stamp from
+the live table itself, so the two agree (see :doc:`autogenerate`).
 
 ``rollback`` and ``stamp`` change the history (and ``rollback`` the
 tables). Both take ``--dry-run`` (``dry_run=True`` from Python), which
@@ -761,7 +762,9 @@ exits 3 when the namespace is not in step with the migration files:
 * the file of an applied migration was edited after it was applied (see
   `Checksums`_);
 * a version is claimed by a run that has not recorded a result (see
-  `Concurrent runs`_): a deploy is still running, or one died.
+  `Concurrent runs`_): a deploy is still running, or one died;
+* with ``--drift``, a table no longer looks the way its migrations left
+  it (see `Drift detection`_).
 
 After a deploy, ``check`` should pass. On a pull request, where new
 migrations are expected, use ``check --allow-pending``: the other
@@ -787,13 +790,60 @@ A job for a pull request and one for after the deploy:
          # On a pull request: new migrations are expected.
          - run: iceberg-ops check --allow-pending
            if: github.event_name == 'pull_request'
-         # After the deploy job: everything must be applied.
-         - run: iceberg-ops check
+         # After the deploy job: everything applied, nothing changed by hand.
+         - run: iceberg-ops check --drift
            if: github.event_name != 'pull_request'
 
 The catalog and namespace come from ``iceberg-ops.yaml`` in the
 repository; credentials come from the job's environment (see
 :doc:`cli`).
+
+Drift detection
+---------------
+
+A table can change without a migration: a hotfix in a notebook, another
+tool, a migration that was edited after it ran. ``check --drift``
+catches that.
+
+Each time a migration's ``upgrade()`` or ``downgrade()`` succeeds, the
+runner records what every table it touched looks like, in the
+``_iceberg_ops.table_state`` Iceberg table: the columns (field id, name,
+type, nullability, with the inner fields of nested types), the
+identifier fields, the partition fields, the sort fields and the format
+version. ``check --drift`` compares each recorded table with the live
+one and fails, with exit status 3, when they differ:
+
+.. code-block:: text
+
+   Check  (namespace: sales)
+     [x] 1 table(s) changed outside their migrations (see repair --accept-drift): sales.orders
+           sales.orders: column 'hotfix' (string) was added
+
+From Python, ``runner.drift()`` returns a ``DriftResult`` with the same
+information per table. What to know:
+
+* **What counts.** Column docs and table properties are not compared:
+  engines and maintenance jobs set properties as a matter of course.
+  Columns are matched by field id, so a column that was dropped and
+  added again under the same name is reported (its old data is gone).
+* **Which tables.** Those a migration reached through the migration
+  context: every ``ctx`` helper, and ``ctx.load_table``. A table changed
+  through ``ctx.catalog`` directly is not recorded. A table has a record
+  only once a migration has touched it under a release that records
+  table state; tables without one are not reported, so drift detection
+  starts empty on an existing project and fills in as migrations run.
+* **A failed migration.** Its tables are not re-recorded, so the steps
+  it did apply show up as drift against the last good state until the
+  migration succeeds.
+* **Accepting a change.** If the out-of-band change is the state you
+  want, record it: ``iceberg-ops repair --accept-drift`` (``--table``
+  limits it; ``--dry-run`` lists). Better still, write the change as a
+  migration; its steps are idempotent, so it applies cleanly over the
+  hotfix and records the table.
+* **Cost.** Recording is one small commit to ``table_state`` per table
+  a migration touches, after the migration itself is recorded. If that
+  commit fails the migration still counts as applied and a warning is
+  logged. ``check`` without ``--drift`` does not read the state table.
 
 Schema contracts
 ----------------

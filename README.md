@@ -37,9 +37,10 @@ recorded in a history table that lives next to your data.
   twice.
 - **A gate for CI.** `iceberg-ops check` exits non-zero when a migration
   is pending, failed, out of order, missing its file, or was edited after
-  it was applied. Every project command can print one JSON document
-  (`--format json`), and the Python API returns the same data as result
-  objects.
+  it was applied. `check --drift` also fails when a table was changed
+  outside its migrations, and says what changed. Every project command
+  can print one JSON document (`--format json`), and the Python API
+  returns the same data as result objects.
 - **A guard on destructive changes.** A migration declares its risk
   (generated ones do it for you); `plan` shows it, and `migrate` will not
   run one that drops a column or a table without `--allow-destructive`.
@@ -55,10 +56,12 @@ recorded in a history table that lives next to your data.
   [autogenerate guide](https://namitkewat.github.io/iceberg-ops/autogenerate.html)
   lists what is and is not compared.
 - **History in your catalog.** `_iceberg_ops.migration_history` is an
-  Iceberg table in the same catalog, holding the latest status of each
-  version per namespace. There is no extra database to run.
-- **Adopt existing tables.** `stamp` records migrations as applied
-  without running them, so tables created by hand can join the workflow.
+  Iceberg table in the same catalog, shared by every namespace you
+  manage. There is no extra database to run.
+- **Adopt existing tables.** `revision --baseline` writes a migration
+  from a live table (schema, partitioning, sort order, properties) and
+  `stamp` records it as applied without running it, so tables created by
+  hand can join the workflow.
 - **Namespace-agnostic files.** Migration helpers take bare table names
   and the runner adds the namespace, so one set of files can be applied
   to `sales`, `staging` or `finance`.
@@ -354,8 +357,8 @@ in-memory PyIceberg catalogs, without mocking PyIceberg, on Linux
 
 Next up, from the [roadmap](https://github.com/namitkewat/iceberg-ops/blob/main/ROADMAP.md):
 
-- autogenerate for nested types and for required / doc changes
-- a baseline migration generated from a live table
+- autogenerate for changes inside nested types
+- a saved plan that is applied only if nothing changed since
 - an integration test against a REST catalog
 
 ## Links

@@ -20,6 +20,7 @@ Schema migrations
    runner
    results
    history
+   drift
    scaffolding
    autogen
    cli
