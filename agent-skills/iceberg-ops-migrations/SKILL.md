@@ -134,6 +134,12 @@ Rules for migration files:
 | `enforce_rename(name, old, new, legacy_archival=False)` | Idempotent rename; no-op if already renamed. If both columns exist it raises, unless `legacy_archival=True`, which archives the existing `new` as `<new>__legacy_N` first |
 | `delete_column(name, column)` | Metadata-only drop; raises if the column is missing; re-adding the name later creates a new, empty column |
 | `delete_column_if_exists(name, column)` | Idempotent drop: a column that is already gone is skipped. Prefer it in `upgrade()` |
+| `make_column_optional(name, column)` | Idempotent: a required column accepts nulls. No way back, so the `downgrade()` raises |
+| `set_identifier_fields(name, *columns)` | Declare the row-identity columns (required columns only); no columns clears them |
+| `move_column(name, column, first=True)` / `before=other` / `after=other` | Change the column order; data files are not rewritten |
+| `rename_table(name, new_name)` | Idempotent table rename or move to another namespace |
+| `upgrade_format_version(name, 2)` | Idempotent and irreversible format upgrade; the `downgrade()` raises |
+| `create_tag(name, tag)` / `remove_tag(name, tag)` | Name the current snapshot before a change; an existing tag is never moved |
 | `update_partition_spec(name, add_fields=[(column, transform, partition_name)], remove_fields=[partition_name])` | Evolve partitioning; transforms come from `pyiceberg.transforms`, e.g. `DayTransform()` |
 | `replace_sort_order(name, sort_fields=[(column, "asc" or "desc")])` | Replace the sort order; empty clears it |
 | `set_table_properties(name, {key: value})` / `unset_table_properties(name, [key])` | Change table properties in one commit |
@@ -199,12 +205,23 @@ iceberg-ops revision --autogenerate -m "add status" \
    files with production credentials.
 2. **Irreversible steps raise.** If a change cannot be undone (a dropped
    column's data, a widened type), `downgrade()` raises
-   `NotImplementedError` with a short reason.
-3. **Run one migration job per namespace.** Concurrent runs against the
-   same namespace are not guarded; serialise them (one CI job, or an
-   orchestrator concurrency limit).
+   `NotImplementedError` with a short reason. Declare what the migration
+   puts at stake: `risk = "destructive"` for a column or table drop,
+   `"irreversible"` when the downgrade raises, `"safe"` otherwise.
+   `migrate` refuses a destructive migration without
+   `--allow-destructive`; pass that flag only when the user has asked
+   for the drop, never to get past the refusal.
+3. **Run one migration job per namespace.** A run claims each version in
+   the history before running it, so a second concurrent run stops with
+   `ConcurrentMigrationError`; serialise the jobs anyway (one CI job, or
+   an orchestrator concurrency limit) so the second one queues. Never run
+   `iceberg-ops repair --release-claims` to get past that error unless
+   the user confirms the other run is dead: it lets the same migration
+   run twice.
 4. **Never edit a migration that has been applied anywhere.** Add a new
-   migration instead.
+   migration instead. `iceberg-ops check` fails on an applied file that
+   changed; `repair --checksums` accepts such an edit and is the user's
+   decision, not a way to make the check pass.
 5. **Rehearse first.** Run `plan`, then `migrate` and `rollback` against a
    scratch SQLite catalog (a copy, or `tmp_path` in a test) before touching
    a shared catalog.

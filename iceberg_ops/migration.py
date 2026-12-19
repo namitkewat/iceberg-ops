@@ -44,6 +44,7 @@ import pyarrow as pa
 
 if TYPE_CHECKING:
     from pyiceberg import types as ice_types
+    from pyiceberg.catalog import Catalog
     from pyiceberg.partitioning import PartitionSpec
     from pyiceberg.schema import Schema as IcebergSchema
     from pyiceberg.table import Table
@@ -52,6 +53,9 @@ if TYPE_CHECKING:
     from iceberg_ops.core.schema import SchemaContract, SchemaEvolutionHelper
 
 logger = logging.getLogger(__name__)
+
+# Values a migration may declare as its ``risk``, mildest first.
+RISK_LEVELS = ("safe", "irreversible", "destructive")
 
 
 @dataclass
@@ -74,7 +78,7 @@ class MigrationContext:
         Human-readable description of the migration.
     """
 
-    catalog: Any
+    catalog: Catalog
     namespace: str
     version: str
     description: str
@@ -136,7 +140,7 @@ class MigrationContext:
         NoSuchTableError
             If the table does not exist.
         """
-        return self.catalog.load_table(self.qualified(identifier))  # type: ignore[no-any-return]
+        return self.catalog.load_table(self.qualified(identifier))
 
     def create_table_if_not_exists(
         self,
@@ -213,7 +217,7 @@ class MigrationContext:
         try:
             tbl = self.catalog.load_table(fqn)
             logger.debug("Table '%s' already exists.", fqn)
-            return tbl  # type: ignore[no-any-return]
+            return tbl
         except NoSuchTableError:
             pass
 
@@ -232,9 +236,9 @@ class MigrationContext:
             tbl = self.catalog.create_table(fqn, schema=schema, **create_kwargs)
         except TableAlreadyExistsError:
             logger.debug("Table '%s' was created concurrently; loading it.", fqn)
-            return self.catalog.load_table(fqn)  # type: ignore[no-any-return]
+            return self.catalog.load_table(fqn)
         logger.info("Created table '%s'.", fqn)
-        return tbl  # type: ignore[no-any-return]
+        return tbl
 
     def drop_table_if_exists(self, identifier: str) -> None:
         """
@@ -544,6 +548,365 @@ class MigrationContext:
             column_name,
             self.qualified(identifier),
         )
+
+    def make_column_optional(self, identifier: str, column_name: str) -> None:
+        """
+        Make a required column optional, so it accepts nulls.
+
+        Idempotent: a column that is already optional is left alone. A
+        metadata-only change. It cannot be undone by a migration (a
+        column can only become required again if no row holds a null,
+        which Iceberg does not check), so the ``downgrade()`` of a
+        migration that calls this should raise ``NotImplementedError``.
+
+        Parameters
+        ----------
+        identifier : str
+            Table name — relative or qualified.
+        column_name : str
+            Name of the column. Dotted paths target nested struct
+            fields.
+
+        Raises
+        ------
+        NoSuchTableError
+            If the table does not exist.
+        ValueError
+            If the column does not exist, or is one of the table's
+            identifier fields (those must stay required; change them
+            with :meth:`set_identifier_fields` first).
+        """
+        table = self.load_table(identifier)
+        schema = table.schema()
+        field = schema.find_field(column_name)
+        if not field.required:
+            logger.debug(
+                "Column '%s' of '%s' is already optional.", column_name, self.qualified(identifier)
+            )
+            return
+        if field.field_id in schema.identifier_field_ids:
+            raise ValueError(
+                f"Column '{column_name}' of {self.qualified(identifier)} is an identifier "
+                "field and must stay required; remove it from the identifier fields first"
+            )
+        with table.update_schema() as upd:
+            upd.make_column_optional(column_name)
+        logger.info("Made column '%s' of '%s' optional.", column_name, self.qualified(identifier))
+
+    def set_identifier_fields(self, identifier: str, *column_names: str) -> None:
+        """
+        Declare the columns that identify a row of the table.
+
+        Iceberg's identifier fields are the table's row identity (its
+        primary key in engines that have the notion); they are not
+        enforced as unique. The given names replace the current set, and
+        calling it with no names clears the set. Idempotent: nothing is
+        committed when the table already has exactly these fields.
+
+        Parameters
+        ----------
+        identifier : str
+            Table name — relative or qualified.
+        *column_names : str
+            The identifier columns. Each must be a required column.
+
+        Raises
+        ------
+        NoSuchTableError
+            If the table does not exist.
+        ValueError
+            If a column does not exist, is optional, or has a type
+            Iceberg does not accept in an identifier (``float``,
+            ``double``, or a field nested in a list or map).
+        """
+        table = self.load_table(identifier)
+        schema = table.schema()
+        if set(column_names) == schema.identifier_field_names():
+            logger.debug("Identifier fields of '%s' are already set.", self.qualified(identifier))
+            return
+        for name in column_names:
+            if not schema.find_field(name).required:
+                raise ValueError(
+                    f"Column '{name}' of {self.qualified(identifier)} is optional; "
+                    "identifier fields must be required columns"
+                )
+        with table.update_schema() as upd:
+            upd.set_identifier_fields(*column_names)
+        logger.info(
+            "Set identifier fields of '%s' to %s.", self.qualified(identifier), list(column_names)
+        )
+
+    def move_column(
+        self,
+        identifier: str,
+        column_name: str,
+        *,
+        first: bool = False,
+        before: str | None = None,
+        after: str | None = None,
+    ) -> None:
+        """
+        Move a column to another position among its siblings.
+
+        Changes the column order of the schema only; data files are not
+        rewritten. Running it again leaves the column where it is, so it
+        is safe to re-run.
+
+        Parameters
+        ----------
+        identifier : str
+            Table name — relative or qualified.
+        column_name : str
+            Name of the column to move. Dotted paths target nested
+            struct fields, which move within their struct.
+        first : bool, optional
+            Move the column to the first position.
+        before : str, optional
+            Move the column directly before this column.
+        after : str, optional
+            Move the column directly after this column.
+
+        Raises
+        ------
+        NoSuchTableError
+            If the table does not exist.
+        ValueError
+            If not exactly one of *first*, *before* and *after* is
+            given, a named column does not exist, or the two columns
+            are not in the same struct.
+        """
+        given = int(bool(first)) + int(before is not None) + int(after is not None)
+        if given != 1:
+            raise ValueError("move_column needs exactly one of first=True, before= and after=")
+        table = self.load_table(identifier)
+        table.schema().find_field(column_name)
+        with table.update_schema() as upd:
+            if before is not None:
+                upd.move_before(column_name, before)
+            elif after is not None:
+                upd.move_after(column_name, after)
+            else:
+                upd.move_first(column_name)
+        logger.info("Moved column '%s' of '%s'.", column_name, self.qualified(identifier))
+
+    # ------------------------------------------------------------------
+    # Table lifecycle
+    # ------------------------------------------------------------------
+
+    def rename_table(self, identifier: str, new_identifier: str) -> None:
+        """
+        Rename a table, or move it to another namespace of the catalog.
+
+        Idempotent: if the old name is gone and the new one exists, the
+        rename is taken as already done. The target namespace is created
+        if it does not exist. The table's data and metadata files stay
+        where they are. Earlier migrations keep the old name in their
+        files; that is fine, they are not run again.
+
+        Parameters
+        ----------
+        identifier : str
+            Current table name — relative or qualified.
+        new_identifier : str
+            New table name — relative or qualified.
+
+        Raises
+        ------
+        ValueError
+            If both names are the same table, or both tables exist.
+        NoSuchTableError
+            If neither table exists.
+        """
+        old = self.qualified(identifier)
+        new = self.qualified(new_identifier)
+        if old == new:
+            raise ValueError(f"rename_table: {old} is already the table's name")
+        old_exists = self.catalog.table_exists(old)
+        new_exists = self.catalog.table_exists(new)
+        if old_exists and new_exists:
+            raise ValueError(
+                f"Cannot rename {old} to {new}: both tables exist. Drop or rename one of them."
+            )
+        if new_exists:
+            logger.debug("Table '%s' is already named '%s'.", old, new)
+            return
+        if not old_exists:
+            from pyiceberg.exceptions import NoSuchTableError
+
+            raise NoSuchTableError(f"Table does not exist: {old}")
+        self.catalog.create_namespace_if_not_exists(new.rsplit(".", 1)[0])
+        self.catalog.rename_table(old, new)
+        logger.info("Renamed table '%s' to '%s'.", old, new)
+
+    def upgrade_format_version(self, identifier: str, format_version: int) -> None:
+        """
+        Upgrade a table to a newer Iceberg format version.
+
+        Idempotent: a table already at *format_version* is left alone.
+        **Irreversible**: Iceberg has no downgrade, so the
+        ``downgrade()`` of a migration that calls this should raise
+        ``NotImplementedError``. Every engine that reads or writes the
+        table must support the new version.
+
+        Parameters
+        ----------
+        identifier : str
+            Table name — relative or qualified.
+        format_version : int
+            The version to upgrade to.
+
+        Raises
+        ------
+        NoSuchTableError
+            If the table does not exist.
+        ValueError
+            If the table is already at a higher version, or the
+            installed PyIceberg cannot write *format_version* (0.12
+            writes versions 1 and 2).
+        """
+        from pyiceberg.table.metadata import SUPPORTED_TABLE_FORMAT_VERSION
+
+        table = self.load_table(identifier)
+        fqn = self.qualified(identifier)
+        current = table.metadata.format_version
+        if current == format_version:
+            logger.debug("Table '%s' is already at format version %d.", fqn, current)
+            return
+        if current > format_version:
+            raise ValueError(
+                f"Table {fqn} is at format version {current}; Iceberg cannot downgrade "
+                f"it to {format_version}"
+            )
+        if format_version > SUPPORTED_TABLE_FORMAT_VERSION:
+            raise ValueError(
+                f"Cannot upgrade {fqn} to format version {format_version}: the installed "
+                f"PyIceberg writes tables up to version {SUPPORTED_TABLE_FORMAT_VERSION}"
+            )
+        with table.transaction() as tx:
+            # PyIceberg types the argument as Literal[1, 2, 3].
+            tx.upgrade_table_version(format_version)  # type: ignore[arg-type]
+        logger.info("Upgraded table '%s' to format version %d.", fqn, format_version)
+
+    def create_tag(
+        self,
+        identifier: str,
+        tag_name: str,
+        *,
+        snapshot_id: int | None = None,
+        max_ref_age_ms: int | None = None,
+    ) -> bool:
+        """
+        Tag a snapshot of a table, so it stays readable under a name.
+
+        Typical use: tag the current snapshot before a migration changes
+        the table, so the earlier state can be read back
+        (``table.scan(snapshot_id=...)`` or ``FOR VERSION AS OF
+        '<tag>'`` in an engine) and is kept by snapshot expiry.
+
+        Idempotent, and it never moves a tag: if a tag of this name
+        exists it is kept where it is, even if it points at another
+        snapshot. That is what a re-run after a partial failure needs,
+        since by then the current snapshot may already be the changed
+        one.
+
+        Parameters
+        ----------
+        identifier : str
+            Table name — relative or qualified.
+        tag_name : str
+            Name of the tag.
+        snapshot_id : int, optional
+            The snapshot to tag. Default: the table's current snapshot.
+        max_ref_age_ms : int, optional
+            How long snapshot expiry keeps the tag, in milliseconds.
+            Default: kept until removed.
+
+        Returns
+        -------
+        bool
+            ``True`` if the tag was created, ``False`` if it already
+            existed.
+
+        Raises
+        ------
+        NoSuchTableError
+            If the table does not exist.
+        ValueError
+            If a branch of that name exists, *snapshot_id* is not a
+            snapshot of the table, or the table has no snapshot yet (an
+            empty table has nothing to tag).
+        """
+        table = self.load_table(identifier)
+        fqn = self.qualified(identifier)
+        if self._existing_tag(table, fqn, tag_name):
+            logger.debug("Tag '%s' already exists on '%s'; kept as it is.", tag_name, fqn)
+            return False
+        if snapshot_id is None:
+            current = table.current_snapshot()
+            if current is None:
+                raise ValueError(f"Table {fqn} has no snapshot to tag '{tag_name}' on")
+            snapshot_id = current.snapshot_id
+        elif table.snapshot_by_id(snapshot_id) is None:
+            raise ValueError(f"Table {fqn} has no snapshot {snapshot_id}")
+        table.manage_snapshots().create_tag(snapshot_id, tag_name, max_ref_age_ms).commit()
+        logger.info("Tagged snapshot %d of '%s' as '%s'.", snapshot_id, fqn, tag_name)
+        return True
+
+    def remove_tag(self, identifier: str, tag_name: str) -> bool:
+        """
+        Remove a tag from a table; the reverse of :meth:`create_tag`.
+
+        Idempotent: a tag that does not exist is skipped. The snapshot
+        itself is not removed, only its name; snapshot expiry may remove
+        it later.
+
+        Parameters
+        ----------
+        identifier : str
+            Table name — relative or qualified.
+        tag_name : str
+            Name of the tag.
+
+        Returns
+        -------
+        bool
+            ``True`` if the tag was removed, ``False`` if there was
+            none.
+
+        Raises
+        ------
+        NoSuchTableError
+            If the table does not exist.
+        ValueError
+            If the name belongs to a branch.
+        """
+        table = self.load_table(identifier)
+        fqn = self.qualified(identifier)
+        if not self._existing_tag(table, fqn, tag_name):
+            logger.debug("Tag '%s' not found on '%s'; skip removal.", tag_name, fqn)
+            return False
+        table.manage_snapshots().remove_tag(tag_name).commit()
+        logger.info("Removed tag '%s' from '%s'.", tag_name, fqn)
+        return True
+
+    @staticmethod
+    def _existing_tag(table: Table, fqn: str, tag_name: str) -> bool:
+        """
+        Whether *table* has a tag called *tag_name*.
+
+        Raises
+        ------
+        ValueError
+            If the name belongs to a branch.
+        """
+        from pyiceberg.table.refs import SnapshotRefType
+
+        ref = table.metadata.refs.get(tag_name)
+        if ref is None:
+            return False
+        if ref.snapshot_ref_type != SnapshotRefType.TAG:
+            raise ValueError(f"'{tag_name}' is a branch of {fqn}, not a tag")
+        return True
 
     # ------------------------------------------------------------------
     # Partition spec management
@@ -941,10 +1304,28 @@ class BaseMigration:
         the project.
     description : str
         Short summary stored in the migration history table.
+    risk : str or None
+        What running ``upgrade()`` puts at stake, declared by the
+        author (generated migrations declare it):
+
+        ``"safe"``
+            ``downgrade()`` restores the previous state.
+        ``"irreversible"``
+            Nothing is lost, but ``downgrade()`` cannot restore the
+            previous state (a widened type, a removed partition field,
+            a format upgrade).
+        ``"destructive"``
+            Data stops being reachable (a dropped column or table).
+            ``migrate`` refuses to run it without
+            ``allow_destructive=True`` (``--allow-destructive``).
+
+        ``None`` (the default) declares nothing: the migration runs as
+        before and ``plan`` shows no risk for it.
     """
 
     version: str = ""
     description: str = ""
+    risk: str | None = None
 
     # ------------------------------------------------------------------
     # Core migration methods

@@ -19,8 +19,9 @@ iceberg_ops/
                    SchemaEvolutionHelper), types.py (Arrow <-> Iceberg types),
                    utils.py (snapshot / upsert / time-travel helpers)
   migration.py     BaseMigration and MigrationContext (the migration-file API)
-  history.py       MigrationHistory: the Iceberg table that records migrations
-  runner.py        MigrationRunner: discover, migrate, rollback, stamp, plan
+  history.py       MigrationHistory: the Iceberg table with one row per attempt; claims
+  runner.py        MigrationRunner: discover, migrate, rollback, stamp, plan, repair
+  results.py       result objects the runner commands return; the CLI prints them as JSON
   scaffolding.py   `init` / `revision` file templates
   autogen.py       schema diff -> migration ops -> generated migration file
   cli.py           the Click CLI (the only module that imports click)

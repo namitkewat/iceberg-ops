@@ -7,12 +7,14 @@ table against a target schema and writes a migration file whose
 the prior state is known.
 
 * From the CLI, the target is a YAML ``SchemaContract`` or an
-  importable ``pa.Schema`` (``module:attr``), and only columns are
-  diffed.
+  importable ``pa.Schema`` (``module:attr``). The partition spec, sort
+  order and table properties are diffed as well when the YAML says what
+  they should be (see `Partitioning, sort order and properties`_).
 * From Python, the target can also be a ``pyiceberg.schema.Schema``,
   and ``spec_diff_to_ops`` / ``sort_order_diff_to_ops`` /
   ``properties_diff_to_ops`` diff the partition spec, sort order and
-  table properties. A ``pyiceberg.schema.Schema`` target identifies
+  table properties from PyIceberg objects. ``diff_table`` does what the
+  CLI does in one call. A ``pyiceberg.schema.Schema`` target identifies
   columns by field ID, so build it from the table's own schema. A
   rename its IDs imply is held to the rules for rename hints: a rename
   onto a name the table already has, or one whose old name is still in
@@ -57,6 +59,18 @@ exposed on the public API:
 * ``properties_diff_to_ops(*, current, target)`` emits
   ``set_property`` / ``remove_property`` ops, preserving the previous
   value in args so the generated downgrade can restore it.
+
+Two more functions sit on top of them:
+
+* ``layout_diff_to_ops(*, table, layout, rename_hints=None,
+  target_columns=())`` produces the partition, sort-order and property
+  ops for a ``TableLayout``, which names columns instead of field IDs
+  and is what a YAML file is read into.
+* ``diff_table(table, target, *, rename_hints=None, layout=None)`` runs
+  the schema diff and, if a layout is given, the layout diff, and
+  returns a ``RevisionPlan``: the ops, plus the notes the CLI prints
+  (columns a non-strict contract kept, differences that are not acted
+  on, and the reasons ``upgrade()`` or ``downgrade()`` would raise).
 
 Renderer
 --------
@@ -108,13 +122,22 @@ What each op renders to:
      - raises (the old source column and transform are not recorded)
    * - ``set_sort_order``
      - ``ctx.replace_sort_order(...)``
-     - raises (the previous order is not recorded)
+     - restores the previous order when the op records it (the layout
+       diff does); otherwise raises
    * - ``set_property``
      - ``ctx.set_table_properties(...)``
      - restores the old value, or unsets a new key
    * - ``remove_property``
      - ``ctx.unset_table_properties(...)``
      - restores the old value; raises when it was not recorded
+
+The generated file also declares ``risk``, the highest class among its
+steps: ``"destructive"`` when it drops a column, ``"irreversible"`` when
+a downgrade above raises or cannot restore the old state, ``"safe"``
+otherwise. ``migrate`` refuses a destructive migration without
+``--allow-destructive`` (see :doc:`schema_migrations`), and the command
+prints the class when it is not ``"safe"``. If you edit the generated
+steps, keep the attribute true.
 
 "Raises" means the whole method raises ``NotImplementedError`` right
 after ``target_table`` is assigned, before any ``ctx`` call, with
@@ -172,6 +195,9 @@ Flags:
 * ``--target-schema-arrow module:attr`` -- import a ``pa.Schema`` (the
   attr must resolve to a ``pa.Schema``). The module must be importable
   from the current directory or the environment.
+* ``--target-layout-yaml PATH`` -- the partitioning, sort order and
+  properties the table should have, when they are not in the
+  ``--target-schema-yaml`` file (see below).
 * ``--rename-hint old:new`` -- repeatable; tells the differ to emit a
   rename rather than drop + add. Hints are validated: an unknown
   column, an old name that is still in the target, a new name that
@@ -184,6 +210,68 @@ file, the command lists the steps that make ``upgrade()`` or
 ``downgrade()`` raise, the table columns a non-strict contract kept,
 and nullability or doc differences it did not change. An invalid
 contract or a bad hint exits 2 without writing a file.
+
+Partitioning, sort order and properties
+---------------------------------------
+
+Three optional keys say what the table's layout should be. Put them in
+the schema contract, next to ``columns``, or in a file of their own
+passed with ``--target-layout-yaml`` (the way to use them with
+``--target-schema-arrow``):
+
+.. code-block:: yaml
+
+   # contracts/orders.yaml
+   columns:
+     - {name: order_id, type: long, required: true}
+     - {name: customer_id, type: long}
+     - {name: region, type: string}
+     - {name: order_date, type: date}
+
+   partition_by:
+     - region                    # identity; the field is named "region"
+     - column: order_date
+       transform: day            # identity, year, month, day, hour,
+                                 # bucket[N] or truncate[W]
+       name: order_day           # default: order_date_day
+
+   sort_by:
+     - customer_id               # ascending
+     - column: order_date
+       direction: desc
+
+   properties:
+     write.target-file-size-bytes: 134217728
+     obsolete.setting: null      # remove this property
+
+How each key is compared:
+
+* **A key that is absent is not compared.** The table keeps its
+  partitioning, sort order or properties. An empty list is a target of
+  its own: ``partition_by: []`` asks for an unpartitioned table and
+  ``sort_by: []`` for an unsorted one.
+* ``partition_by`` is matched by partition field name. A field in the
+  file and not on the table is added; a field on the table and not in
+  the file is removed. A field that keeps its name but changes column
+  or transform is refused: give the new field another name, so the old
+  one is removed and the new one added. Columns are named as they are
+  after the revision's renames, and may be columns the same revision
+  adds. A partition field needs ``pyiceberg-core`` (the ``transforms``
+  extra) for PyIceberg to *write* through a non-identity transform; the
+  migration itself only changes metadata.
+* ``sort_by`` replaces the whole sort order when it differs. The
+  generated ``downgrade()`` restores the previous order, unless that
+  order uses a transform or a null ordering that ``sort_by`` cannot
+  express, in which case the downgrade raises until you edit it.
+* ``properties`` lists only what you care about: a listed property is
+  set when its value differs, a property set to ``null`` is removed, and
+  every other property on the table is left alone. Values are stored as
+  strings. ``format-version`` is refused here; a format upgrade is a
+  ``ctx.upgrade_format_version(...)`` call in a hand-written migration.
+
+Changing the partition spec or sort order affects files written from
+then on. Existing data files keep the layout they were written with
+until they are rewritten.
 
 Python API
 ----------
@@ -242,8 +330,9 @@ Limitations
   a drop + add.
 * Steps that cannot run as generated (a type change that is not a
   promotion, nested types) or cannot be reversed (column drop, type
-  widening, partition-field removal, sort-order replacement, property
-  removal without a recorded old value) make the affected method raise
+  widening, partition-field removal, replacing a sort order that could
+  not be recorded, property removal without a recorded old value) make
+  the affected method raise
   ``NotImplementedError`` before any step runs. The generated calls
   stay in the file as comments for manual completion.
 * Type changes are one-way. Only ``int -> long``, ``float -> double``

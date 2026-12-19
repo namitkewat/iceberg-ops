@@ -104,7 +104,8 @@ class TestConcurrencyRace:
 
         rows = [r for r in _raw_history(ca) if r[1] == "sales"]
         assert rows == [("0001", "sales", "applied")]
-        # Both upgrade() calls ran; the idempotent one left a single table.
+        # Only the first runner's upgrade() ran: the second stopped at the claim.
+        assert capsys.readouterr().out.count("Applying 0001") == 1
         assert ca.load_table("sales.orders") is not None
 
     def test_other_namespace_both_recorded(
@@ -159,7 +160,7 @@ class TestCommitConflictInMigration:
             raise CommitFailedException("requirement failed")
     """
 
-    def test_upgrade_commit_conflict_records_nothing(self, sqlite_catalog, tmp_path) -> None:
+    def test_upgrade_commit_conflict_is_a_failed_attempt(self, sqlite_catalog, tmp_path) -> None:
         d = tmp_path / "migrations"
         d.mkdir()
         (d / "0001_conflict.py").write_text(textwrap.dedent(self._UPGRADE_CONFLICT))
@@ -167,7 +168,9 @@ class TestCommitConflictInMigration:
         with pytest.raises(ConcurrentMigrationError, match="concurrent commit") as excinfo:
             runner.migrate()
         assert isinstance(excinfo.value.__cause__, CommitFailedException)
-        assert runner._history.get_all("ns") == []
+        # The claim is closed, so the next run is not blocked by it.
+        (row,) = runner._history.get_all("ns")
+        assert row["status"] == "failed" and row["error"].startswith("CommitFailedException")
 
     def test_downgrade_commit_conflict_maps_to_concurrent_error(
         self,

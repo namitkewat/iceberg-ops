@@ -205,14 +205,19 @@ Format versions, delete files and deletion vectors
 Concurrency
 -----------
 
-Concurrent runs against one namespace are not guarded: run one migration
-job per namespace at a time, for example one CI job or a concurrency
-group in your orchestrator. If two ``migrate`` runs overlap, both can
-execute ``upgrade()``; the second one to record history raises
-``ConcurrentMigrationError``, and the history keeps one row per version
-and namespace. Because that run's ``upgrade()`` may already have run,
-keep ``upgrade()`` idempotent. Runners for different namespaces can
-share the history table. See :doc:`schema_migrations` for the details.
+Concurrent runs against one namespace exclude each other. A run claims
+a version in the history table before it runs it; if two ``migrate``
+runs overlap, one gets the claim and the other raises
+``ConcurrentMigrationError`` before its ``upgrade()``. The claim relies
+on the catalog rejecting a commit that is based on stale table metadata,
+which the Iceberg commit protocol requires of a catalog. A claim has no
+expiry: a run that is killed between the claim and the result leaves it
+behind, and ``iceberg-ops repair --release-claims`` removes it. The
+released ``upgrade()`` may have partly run, so keep ``upgrade()``
+idempotent. A CI concurrency group per namespace is still a good idea:
+it turns a refused second run into a queued one. Runners for different
+namespaces can share the history table. See :doc:`schema_migrations`
+for the details.
 
 A data-migration checkpoint file belongs to one job. A run holds a lock
 file next to it (``<checkpoint>.lock``), so a second run on the same

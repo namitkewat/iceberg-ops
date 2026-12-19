@@ -7,6 +7,121 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The migration history changes shape in this release: it keeps one row
+per attempt, and a run claims a version in it before running it. An
+existing history table is upgraded in place by the first command that
+writes to it, and releases up to 0.3 cannot use the table afterwards, so
+move every job that runs migrations against a catalog to this release
+together. See "Upgrading from 0.3 or earlier" in the migration guide.
+
+### Added
+
+- Claim before apply: `migrate` and `rollback` write a `claimed` row for
+  a version before they call `upgrade()` or `downgrade()`. Of two runs
+  that reach the same version, one gets the claim and the other raises
+  `ConcurrentMigrationError` without running anything; a run that
+  starts while another holds a claim in the namespace refuses to start
+  and names the holder. Until now both runs could execute `upgrade()`.
+- The history table keeps one row per attempt, with new columns:
+  `attempt`, `operation` (`upgrade`, `downgrade`, `stamp`, `repair`),
+  `started_at`, `duration_ms`, `checksum`, `tool_version` and
+  `applied_by`. `MigrationHistory` gains `claim()`, `finish()`,
+  `abandon()`, `release_claim()`, `record_checksum()`, `get_attempts()`
+  and `get_claims()`.
+- Migration-file checksums: the SHA-256 of the file (line endings
+  normalised to LF) is recorded when a version is applied or stamped.
+  `status` marks an applied version whose file changed since, `check`
+  fails on it, and `migrate` warns. `iceberg_ops.runner.migration_checksum`
+  computes it.
+- `iceberg-ops repair` (`MigrationRunner.repair()`), which only writes
+  history rows: `--release-claims` releases a claim left by a run that
+  died, `--checksums` accepts an edit to an applied migration by
+  recording the file's current checksum. `--dry-run` lists; version
+  arguments limit it.
+- `applied_by` is `<user>@<host>` unless the `ICEBERG_OPS_APPLIED_BY`
+  environment variable or `MigrationRunner(applied_by=...)` sets it.
+  It is stored in the history table, which everyone with access to the
+  catalog can read.
+- `revision --autogenerate` also generates partition, sort-order and
+  property changes. The target is three optional keys (`partition_by`,
+  `sort_by`, `properties`) in the schema contract YAML or in a file
+  passed with the new `--target-layout-yaml`; a key that is absent is
+  not compared. From Python: `iceberg_ops.autogen.TableLayout`,
+  `layout_diff_to_ops()` and `diff_table()`, which returns a
+  `RevisionPlan`.
+- A generated sort-order change can be rolled back: the generated
+  `downgrade()` restores the previous order where it used to raise.
+- `iceberg_ops.scaffolding.next_revision_path()`: the version and file
+  path the next revision would get.
+- Risk classes: a migration may declare `risk = "safe"`,
+  `"irreversible"` or `"destructive"`, and generated migrations do
+  (`iceberg_ops.autogen.op_risk()` / `ops_risk()`). `plan` shows the
+  class and `MigrationState.risk` carries it. `migrate` refuses a run
+  that includes a pending destructive migration, before applying
+  anything, unless `--allow-destructive`
+  (`migrate(allow_destructive=True)`) is given; it raises
+  `DestructiveMigrationError`.
+- `MigrationContext` operations: `make_column_optional`,
+  `set_identifier_fields`, `move_column`, `rename_table`,
+  `upgrade_format_version`, `create_tag` and `remove_tag`. Each is safe
+  to run again: an optional column, a renamed table, an upgraded format
+  version or an existing tag is left as it is, and `create_tag` never
+  moves a tag.
+- `iceberg-ops check`: a gate for CI and deploy pipelines. It writes
+  nothing and exits 3 when a migration is pending, a migration's latest
+  attempt failed, a pending migration has a lower version than an
+  applied one (out of order), an applied version has no migration
+  file, an applied migration file was edited, or a version is claimed
+  by an unfinished run. `--allow-pending` accepts migrations that are
+  not applied yet, for use on pull requests.
+- The runner commands return result objects (`iceberg_ops.results`:
+  `StatusResult`, `PlanResult`, `MigrateResult`, `RollbackResult`,
+  `StampResult`, `RepairResult`, `HistoryResult`) in addition to
+  printing their report. `StatusResult` answers what a gate asks:
+  `pending`, `failed`, `out_of_order`, `missing_files`, `edited`,
+  `claimed`. Each result has `to_dict()`.
+- `MigrationRunner(echo=...)`: `None` runs silently, a callable
+  receives the report lines; the default still prints.
+- `--format json` (a global option): the project commands print one
+  JSON document, the `to_dict()` form of the result, in place of the
+  text report.
+- `-v` / `--verbose`: log progress to standard error (`-vv` for debug).
+- `MigrationFailedError` (a `RuntimeError`), raised by `migrate()` when
+  a migration fails, with the failed `version` and the migrations the
+  run had `applied` by then.
+
+### Changed
+
+- The history table layout is now `2` (table property
+  `iceberg-ops.history-format`). A layout-1 table is read as it is and
+  upgraded in place, in one commit, by the first history write; its rows
+  are kept as attempt 1 of their version. The upgrade is one-way:
+  releases 0.2 and 0.3 refuse the upgraded table with
+  `HistoryFormatError`.
+- `history` lists every attempt (version, attempt number, operation,
+  status, time, who) where it listed one line per version. `status` is
+  unchanged and shows the current state of each version.
+- A run killed between its claim and its result leaves the claim, and
+  later runs of that namespace stop with `ConcurrentMigrationError`
+  until `repair --release-claims` is run. An exception or Ctrl-C inside
+  `upgrade()` does not leave a claim.
+- A `downgrade()` that fails is recorded as a failed attempt (the
+  version stays applied); nothing was recorded before. A migration
+  whose own commit hits a concurrent commit is recorded as a failed
+  attempt too.
+- `MigrationHistory.record_applied()`, `record_failed()` and
+  `record_rolled_back()` add an attempt row; they replaced the
+  version's row before. `get_all()` still returns one row per version.
+- A newly generated migration that drops a column declares
+  `risk = "destructive"`, so `migrate` needs `--allow-destructive` to
+  run it. Migrations generated by earlier releases, and hand-written
+  ones without a `risk` attribute, run as before.
+- Exit statuses are distinct: `migrate-data --verify` exits 4 on a
+  mismatch and `run-policies` exits 5 when a policy fails or cannot be
+  read (both were 2, the status of a usage error); `check` uses 3.
+- `MigrationRunner` and `MigrationContext` type their `catalog` as
+  `pyiceberg.catalog.Catalog` (it was `Any`).
+
 ## [0.3.0] - 2026-12-19
 
 A hardening release for the modules around the migration workflow: the

@@ -280,7 +280,7 @@ Key flags:
 * ``--dry-run`` -- pre-flight only: runs the checks and counts rows +
   bytes, does not write.
 * ``--verify {row_count|partition_hash|sample}`` -- run a
-  post-migration check (skipped on a dry run). A mismatch exits 2.
+  post-migration check (skipped on a dry run). A mismatch exits 4.
 
 Errors from the migrator (a refused resume, a missing extra, a missing
 destination table, ...) print one ``Error:`` line and exit 1; set

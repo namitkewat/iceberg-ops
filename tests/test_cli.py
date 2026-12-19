@@ -1348,7 +1348,7 @@ class TestTargetAndSteps:
         """A target the runner rejects surfaces as a usage error (exit 2)."""
         from iceberg_ops.runner import MigrationRunner
 
-        def _reject(self: MigrationRunner, target: str | None = None) -> None:
+        def _reject(self: MigrationRunner, target: str | None = None, **_kwargs: object) -> None:
             raise ValueError(f"Unknown target version {target!r}")
 
         monkeypatch.setattr(MigrationRunner, "migrate", _reject)
@@ -2226,7 +2226,7 @@ class TestRunPoliciesUnreadable:
 
         monkeypatch.setattr(polaris_pkg, "fetch_table_policies", fake_fetch)
         result = CliRunner().invoke(main, [*_RUN_POLICIES, "--polaris-token", "t"])
-        assert result.exit_code == 2, result.output
+        assert result.exit_code == 5, result.output
         assert "No applicable policies" not in result.output
         assert "unreadable policy" in result.stderr
         assert "could not be read; nothing was dispatched" in result.stderr
@@ -2256,3 +2256,206 @@ class TestRollbackAndStampDryRun:
         assert result.output.count("[would stamp]") == 2
         status = runner.invoke(main, [*_SQLITE_ARGS, "status"])
         assert set(_statuses(status.output).values()) == {"pending"}
+
+
+class TestJsonOutput:
+    """``--format json`` prints one JSON document per project command."""
+
+    @staticmethod
+    def _json(result) -> dict:
+        import json
+
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)
+
+    def test_every_project_command_prints_one_document(self, cli_cwd: Path) -> None:
+        _write_migrations(cli_cwd / "migrations", 3)
+        runner = CliRunner()
+        base = [*_SQLITE_ARGS, "--format", "json"]
+
+        plan = self._json(runner.invoke(main, [*base, "plan", "--target", "2"]))
+        assert plan["target"] == "0002"
+        assert [m["version"] for m in plan["pending"]] == ["0001", "0002"]
+
+        migrated = self._json(runner.invoke(main, [*base, "migrate", "--target", "2"]))
+        assert [m["version"] for m in migrated["applied"]] == ["0001", "0002"]
+
+        status = self._json(runner.invoke(main, [*base, "status"]))
+        assert status["namespace"] == "ns"
+        assert status["pending"] == ["0003"]
+        assert [m["status"] for m in status["migrations"]] == ["applied", "applied", "pending"]
+        assert self._json(runner.invoke(main, [*base, "current"])) == status
+
+        history = self._json(runner.invoke(main, [*base, "history"]))
+        assert [m["version"] for m in history["records"]] == ["0001", "0002"]
+
+        preview = self._json(runner.invoke(main, [*base, "rollback", "--dry-run"]))
+        assert preview["dry_run"] is True
+        assert [m["version"] for m in preview["rolled_back"]] == ["0002"]
+
+        undone = self._json(runner.invoke(main, [*base, "rollback"]))
+        assert undone["dry_run"] is False
+        assert [m["status"] for m in undone["rolled_back"]] == ["rolled_back"]
+
+        stamped = self._json(runner.invoke(main, [*base, "stamp", "--target", "2"]))
+        assert [m["version"] for m in stamped["stamped"]] == ["0002"]
+
+    def test_json_mode_prints_no_text_report(self, cli_cwd: Path) -> None:
+        _write_migrations(cli_cwd / "migrations", 1)
+        result = CliRunner().invoke(main, [*_SQLITE_ARGS, "--format", "json", "migrate"])
+        assert result.exit_code == 0, result.output
+        assert result.stdout.lstrip().startswith("{")
+        assert "Applying" not in result.stdout and "Done." not in result.stdout
+
+    def test_text_is_still_the_default(self, cli_cwd: Path) -> None:
+        _write_migrations(cli_cwd / "migrations", 1)
+        result = CliRunner().invoke(main, [*_SQLITE_ARGS, "migrate"])
+        assert result.exit_code == 0, result.output
+        assert "Applying 0001 - create t1" in result.output
+        assert "{" not in result.output
+
+    def test_failure_in_json_mode_keeps_stdout_clean(self, cli_cwd: Path) -> None:
+        (cli_cwd / "migrations").mkdir()
+        (cli_cwd / "migrations" / "0001_bad.py").write_text(
+            textwrap.dedent(
+                """
+                from iceberg_ops.migration import BaseMigration
+                class Migration(BaseMigration):
+                    version = "0001"
+                    description = "bad"
+                    def upgrade(self, ctx): raise ValueError("boom")
+                    def downgrade(self, ctx): pass
+                """
+            ),
+            encoding="utf-8",
+        )
+        result = CliRunner().invoke(main, [*_SQLITE_ARGS, "--format", "json", "migrate"])
+        assert result.exit_code == 1
+        assert result.stdout == ""
+        assert "Migration 0001 failed: boom" in result.stderr
+
+    def test_unknown_format_is_a_usage_error(self, cli_cwd: Path) -> None:
+        result = CliRunner().invoke(main, [*_SQLITE_ARGS, "--format", "yaml", "status"])
+        assert result.exit_code == 2
+
+
+class TestCheckCommand:
+    """``check`` is the CI gate: exit 3 when files and history are out of step."""
+
+    def test_passes_when_everything_is_applied(self, cli_cwd: Path) -> None:
+        _write_migrations(cli_cwd / "migrations", 2)
+        runner = CliRunner()
+        assert runner.invoke(main, [*_SQLITE_ARGS, "migrate"]).exit_code == 0
+
+        result = runner.invoke(main, [*_SQLITE_ARGS, "check"])
+
+        assert result.exit_code == 0, result.output
+        assert "[ok] 2 applied, nothing to do." in result.output
+
+    def test_pending_migrations_fail_unless_allowed(self, cli_cwd: Path) -> None:
+        _write_migrations(cli_cwd / "migrations", 2)
+        runner = CliRunner()
+        assert runner.invoke(main, [*_SQLITE_ARGS, "migrate", "--target", "1"]).exit_code == 0
+
+        failed = runner.invoke(main, [*_SQLITE_ARGS, "check"])
+        allowed = runner.invoke(main, [*_SQLITE_ARGS, "check", "--allow-pending"])
+
+        assert failed.exit_code == 3, failed.output
+        assert "[x] 1 pending migration(s): 0002" in failed.output
+        assert allowed.exit_code == 0, allowed.output
+        assert "(pending migrations allowed)" in allowed.output
+
+    def test_writes_nothing(self, cli_cwd: Path) -> None:
+        _write_migrations(cli_cwd / "migrations", 1)
+        result = CliRunner().invoke(main, [*_SQLITE_ARGS, "check"])
+        assert result.exit_code == 3
+        # Not even the history table: status still shows a clean slate.
+        status = CliRunner().invoke(main, [*_SQLITE_ARGS, "status"])
+        assert set(_statuses(status.output).values()) == {"pending"}
+
+    def test_failed_migration_fails_even_with_allow_pending(self, cli_cwd: Path) -> None:
+        (cli_cwd / "migrations").mkdir()
+        (cli_cwd / "migrations" / "0001_bad.py").write_text(
+            textwrap.dedent(
+                """
+                from iceberg_ops.migration import BaseMigration
+                class Migration(BaseMigration):
+                    version = "0001"
+                    description = "bad"
+                    def upgrade(self, ctx): raise ValueError("boom")
+                    def downgrade(self, ctx): pass
+                """
+            ),
+            encoding="utf-8",
+        )
+        runner = CliRunner()
+        assert runner.invoke(main, [*_SQLITE_ARGS, "migrate"]).exit_code == 1
+
+        result = runner.invoke(main, [*_SQLITE_ARGS, "check", "--allow-pending"])
+
+        assert result.exit_code == 3, result.output
+        assert "[x] 1 failed migration(s): 0001" in result.output
+
+    def test_out_of_order_and_missing_file_in_json(self, cli_cwd: Path) -> None:
+        import json
+
+        migrations = cli_cwd / "migrations"
+        _write_migrations(migrations, 3)
+        (migrations / "0001_create_t1.py").rename(cli_cwd / "held_back.py")
+        runner = CliRunner()
+        assert runner.invoke(main, [*_SQLITE_ARGS, "migrate"]).exit_code == 0
+        # 0001 arrives late, and the file of the applied 0003 is lost.
+        (cli_cwd / "held_back.py").rename(migrations / "0001_create_t1.py")
+        (migrations / "0003_create_t3.py").unlink()
+
+        result = runner.invoke(
+            main, [*_SQLITE_ARGS, "--format", "json", "check", "--allow-pending"]
+        )
+
+        assert result.exit_code == 3, result.output
+        data = json.loads(result.stdout)
+        assert data["ok"] is False and data["allow_pending"] is True
+        assert data["problems"] == {
+            "pending": [],
+            "failed": [],
+            "out_of_order": ["0001"],
+            "missing_files": ["0003"],
+            "edited": [],
+            "claimed": [],
+        }
+        assert data["applied"] == ["0002", "0003"]
+
+    def test_needs_a_catalog_and_namespace(self, cli_cwd: Path) -> None:
+        result = CliRunner().invoke(main, ["check"])
+        assert result.exit_code == 2
+
+
+class TestVerboseAndExitCodes:
+    def test_verbose_logs_progress_to_stderr(self, cli_cwd: Path) -> None:
+        import logging
+
+        _write_migrations(cli_cwd / "migrations", 1)
+        root = logging.getLogger()
+        handlers, level = list(root.handlers), root.level
+        try:
+            result = CliRunner().invoke(main, [*_SQLITE_ARGS, "-v", "migrate"])
+        finally:
+            for handler in list(root.handlers):
+                if handler not in handlers:
+                    root.removeHandler(handler)
+            for handler in handlers:
+                if handler not in root.handlers:
+                    root.addHandler(handler)
+            root.setLevel(level)
+        assert result.exit_code == 0, result.output
+        assert "INFO iceberg_ops.runner: Applying 0001" in result.stderr
+        assert "INFO iceberg_ops.runner" not in result.stdout
+
+    def test_verify_mismatch_has_its_own_exit_code(self, cli_cwd: Path) -> None:
+        _seed_items(cli_cwd)
+        runner = CliRunner()
+        assert runner.invoke(main, _MIGRATE_DATA).exit_code == 0
+        # A second append doubles the destination: the counts no longer match.
+        result = runner.invoke(main, [*_MIGRATE_DATA, "--verify", "row_count"])
+        assert result.exit_code == 4, result.output
+        assert "MISMATCH" in result.output

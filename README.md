@@ -30,14 +30,28 @@ recorded in a history table that lives next to your data.
   and `downgrade()`, driven by `migrate`, `rollback`, `plan`, `status`,
   `history` and `stamp` from the CLI or the Python API. A `downgrade()`
   that cannot undo a step should raise `NotImplementedError`.
+- **A history you can audit.** Every attempt is a row in an Iceberg table
+  in your own catalog: what ran, when, for how long, by whom, with which
+  release, and the checksum of the migration file. A run claims a version
+  there before it runs it, so two deploys cannot apply the same migration
+  twice.
+- **A gate for CI.** `iceberg-ops check` exits non-zero when a migration
+  is pending, failed, out of order, missing its file, or was edited after
+  it was applied. Every project command can print one JSON document
+  (`--format json`), and the Python API returns the same data as result
+  objects.
+- **A guard on destructive changes.** A migration declares its risk
+  (generated ones do it for you); `plan` shows it, and `migrate` will not
+  run one that drops a column or a table without `--allow-destructive`.
 - **Autogenerate.** `revision --autogenerate` diffs a live table against a
   YAML schema contract or a `pyarrow.Schema` and writes a migration file
   for you to review. Renames come from explicit `--rename-hint old:new`
   pairs. A step that cannot run makes the generated `upgrade()` raise,
   and a step that cannot be undone makes the generated `downgrade()`
   raise, before any step runs. Changes to struct, list and map columns
-  are written by hand. The CLI diffs columns; the Python API also diffs
-  partition spec, sort order and table properties. The
+  are written by hand. Partition, sort-order and property changes are
+  generated too, from `partition_by`, `sort_by` and `properties` keys in
+  the YAML. The
   [autogenerate guide](https://namitkewat.github.io/iceberg-ops/autogenerate.html)
   lists what is and is not compared.
 - **History in your catalog.** `_iceberg_ops.migration_history` is an
@@ -181,7 +195,9 @@ runner.plan()
 runner.migrate()
 ```
 
-The runner methods print their report. Integration tests cover SQLite and
+The runner methods print their report and return it as a result object
+(`runner.status().pending`, for example); pass `echo=None` to
+`MigrationRunner` to run silently. Integration tests cover SQLite and
 in-memory catalogs; Glue, REST, Hive and S3 Tables catalogs go through
 PyIceberg and have not yet been tested against live services.
 [Catalog compatibility reports](https://github.com/namitkewat/iceberg-ops/issues)
@@ -196,10 +212,12 @@ namespace.
   `sort_order`, `properties` and `location`, applied on create;
   `partition_spec` / `sort_order` need a `pyiceberg.schema.Schema`, so
   with a `pa.Schema` call `update_partition_spec` / `replace_sort_order`
-  after creating), `drop_table_if_exists`, `load_table`
+  after creating), `drop_table_if_exists`, `rename_table`,
+  `upgrade_format_version`, `create_tag` / `remove_tag`, `load_table`
 - Columns: `add_column`, `enforce_column` (idempotent, with opt-in
   `legacy_archival` for type changes Iceberg cannot promote),
-  `enforce_rename`, `delete_column`, `delete_column_if_exists`
+  `enforce_rename`, `delete_column`, `delete_column_if_exists`,
+  `make_column_optional`, `set_identifier_fields`, `move_column`
 - Layout: `update_partition_spec`, `replace_sort_order`,
   `set_clustering_keys`
 - Properties: `set_table_properties`, `unset_table_properties`,
@@ -254,10 +272,11 @@ properties, shipped as a Python library and CLI on top of PyIceberg.
 - a merge-on-read writer: the rewrites it performs are copy-on-write, and
   it does not write delete files or deletion vectors. Compaction refuses
   a table that already contains them;
-- a lock service: concurrent runs for one namespace are not guarded. A
-  second concurrent run is detected when it records history
-  (`ConcurrentMigrationError`), but its `upgrade()` may already have run.
-  Run migrations for a namespace from a single job;
+- a lock service with leases: a run claims each version in the history
+  table before it runs it, so a second concurrent run stops with
+  `ConcurrentMigrationError` before its `upgrade()`. A claim does not
+  expire, though: if a run is killed half-way, release its claim with
+  `iceberg-ops repair --release-claims` before the next run;
 - a partition-rewrite engine: `migrate-data --write-mode
   overwrite_partition` is refused unless the whole migration fits in one
   commit.
@@ -335,10 +354,7 @@ in-memory PyIceberg catalogs, without mocking PyIceberg, on Linux
 
 Next up, from the [roadmap](https://github.com/namitkewat/iceberg-ops/blob/main/ROADMAP.md):
 
-- an `iceberg-ops check` command that fails CI when migrations are
-  pending or failed
-- claim-before-apply and an append-only history for concurrent runs
-- CLI autogenerate for partition spec, sort order and table properties
+- autogenerate for nested types and for required / doc changes
 - a baseline migration generated from a live table
 - an integration test against a REST catalog
 

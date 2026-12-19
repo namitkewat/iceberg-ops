@@ -21,18 +21,6 @@ or for something missing, open an issue or start a Discussion (Ideas).
 
 ## Next (0.4): a deeper migration core
 
-- Safer concurrent runs: claim a migration version before applying it, and
-  keep an append-only history (one row per attempt) instead of one row per
-  version.
-- A structured runner API that returns results instead of printing them,
-  and an `iceberg-ops check` command that exits non-zero in CI when
-  migrations are pending or recorded as failed.
-- Migration-file checksums (line-ending normalised), so an edited,
-  already-applied migration is detected.
-- CLI autogenerate for partition spec, sort order and table properties (the
-  Python API already diffs them).
-- Risk classes for generated operations, so a review can see which steps
-  are metadata-only and which cannot be undone.
 - Autogenerate diffs for nested types and for required / doc changes.
 - Adopt an existing table: generate a baseline migration from a live table,
   then `stamp` it.

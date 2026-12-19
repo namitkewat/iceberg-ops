@@ -220,9 +220,9 @@ saying so on every run.
 * ``--dry-run`` forwards ``dry_run=True`` to every maintenance op so
   the table isn't mutated. A real run expires snapshots and needs
   ``--yes``; without either flag the command is a usage error.
-* Exit codes: 1 when the Polaris request fails, 2 when any policy
+* Exit codes: 1 when the Polaris request fails, 5 when any policy
   dispatch fails or a policy could not be read (skipped policies do
-  not count), 0 otherwise.
+  not count), 2 for a usage error, 0 otherwise.
 
 Python API
 ----------

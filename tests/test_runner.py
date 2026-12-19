@@ -248,10 +248,10 @@ class TestMigrate:
         )
         runner = MigrationRunner(sqlite_catalog, namespace="ns", migrations_dir=str(d))
 
-        def broken_record_failed(*args: object, **kwargs: object) -> None:
+        def broken_finish(*args: object, **kwargs: object) -> None:
             raise OSError("history write failed")
 
-        monkeypatch.setattr(runner._history, "record_failed", broken_record_failed)
+        monkeypatch.setattr(runner._history, "finish", broken_finish)
         with (
             caplog.at_level("ERROR", logger="iceberg_ops.runner"),
             pytest.raises(RuntimeError, match="original problem") as excinfo,
@@ -283,10 +283,10 @@ class TestMigrate:
         )
         runner = MigrationRunner(sqlite_catalog, namespace="ns", migrations_dir=str(d))
 
-        def racing_record_failed(*args: object, **kwargs: object) -> None:
+        def racing_finish(*args: object, **kwargs: object) -> None:
             raise ConcurrentMigrationError("another runner recorded 0001")
 
-        monkeypatch.setattr(runner._history, "record_failed", racing_record_failed)
+        monkeypatch.setattr(runner._history, "finish", racing_finish)
         with pytest.raises(ConcurrentMigrationError, match="another runner"):
             runner.migrate()
 

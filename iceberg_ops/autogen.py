@@ -29,6 +29,14 @@ Public API
 :func:`properties_diff_to_ops(*, current, target)`
     Emit ``set_property`` / ``remove_property`` ops.
 
+:class:`TableLayout` and :func:`layout_diff_to_ops(*, table, layout, rename_hints=None, target_columns=())`
+    The same three diffs for a layout written by column name (in a YAML
+    file, for example).
+
+:func:`diff_table(table, target, *, rename_hints=None, layout=None)`
+    Schema and layout diff of one table in one call, with the notes a
+    front-end prints (:class:`RevisionPlan`).
+
 :func:`render_migration_body(ops, *, target_table)`
     Translate a ``list[MigrationOp]`` into ``(upgrade_body,
     downgrade_body)`` Python source strings ready to drop into a
@@ -57,13 +65,15 @@ Scope
 - Steps that cannot run as generated (incompatible type changes, nested
   types, dropping a column the partition spec, sort order or identifier
   fields reference) or cannot be reversed (column drops, type widening,
-  partition-field removal, sort-order replacement, property removal with
-  an unknown old value) make the affected ``upgrade`` / ``downgrade``
+  partition-field removal, replacing a sort order that was not
+  recorded, property removal with an unknown old value) make the affected ``upgrade`` / ``downgrade``
   raise :class:`NotImplementedError` before any step runs. The generated
   calls are kept as comments so the author can finish the method by
   hand.
-- Partition specs and sort orders are diffed for programmatic use; the
-  CLI front-end (``revision --autogenerate``) is schema-only.
+- Partition specs, sort orders and properties are diffed too. The CLI
+  front-end (``revision --autogenerate``) reads their target from the
+  ``partition_by``, ``sort_by`` and ``properties`` keys of a YAML file
+  (:class:`TableLayout`).
 - Nullability and doc changes on existing columns are not emitted yet.
 """
 
@@ -96,6 +106,7 @@ from iceberg_ops.core.types import (
     is_allowed_promotion,
     required_format_version,
 )
+from iceberg_ops.migration import RISK_LEVELS
 from iceberg_ops.scaffolding import _docstring_text
 
 logger = logging.getLogger(__name__)
@@ -130,6 +141,51 @@ class MigrationOp:
 
     kind: MigrationOpKind
     args: dict[str, Any] = field(default_factory=dict)
+
+
+def op_risk(op: MigrationOp) -> str:
+    """
+    Return the risk class of one op (see ``BaseMigration.risk``).
+
+    Parameters
+    ----------
+    op : MigrationOp
+        The op.
+
+    Returns
+    -------
+    str
+        ``"destructive"`` for a column drop; ``"irreversible"`` for a
+        step whose downgrade cannot restore the previous state (a type
+        change, a partition-field removal, a sort-order or property
+        change whose old value is not recorded); ``"safe"`` otherwise.
+    """
+    if op.kind == "delete_column":
+        return "destructive"
+    if op.kind in ("type_change", "remove_partition_field"):
+        return "irreversible"
+    if op.kind == "set_sort_order" and op.args.get("old_sort_fields") is None:
+        return "irreversible"
+    if op.kind == "remove_property" and op.args.get("old_value") is None:
+        return "irreversible"
+    return "safe"
+
+
+def ops_risk(ops: Iterable[MigrationOp]) -> str:
+    """
+    Return the highest risk class among *ops* (``"safe"`` for none).
+
+    Parameters
+    ----------
+    ops : iterable of MigrationOp
+        The ops of one migration.
+
+    Returns
+    -------
+    str
+        ``"safe"``, ``"irreversible"`` or ``"destructive"``.
+    """
+    return max((op_risk(op) for op in ops), key=RISK_LEVELS.index, default="safe")
 
 
 # ===========================================================================
@@ -984,6 +1040,393 @@ def properties_diff_to_ops(
 
 
 # ===========================================================================
+# Table layout by column name (partitioning, sort order, properties)
+# ===========================================================================
+
+_LAYOUT_KEYS = ("partition_by", "sort_by", "properties")
+
+# Suffix of the default partition-field name for each transform, as other
+# Iceberg tools name them (``order_date_day``, ``id_bucket``).
+_PARTITION_NAME_SUFFIX = {"bucket": "_bucket", "truncate": "_trunc"}
+
+
+@dataclass(frozen=True)
+class TableLayout:
+    """
+    The partitioning, sort order and properties a table should have.
+
+    Columns are named, not referenced by field id, so the layout can be
+    written in a file and can mention a column the same revision adds.
+    Each part is optional: a part that is ``None`` is not compared, so
+    the table keeps what it has. An empty ``partition_by`` or
+    ``sort_by`` asks for an unpartitioned or unsorted table.
+
+    Attributes
+    ----------
+    partition_by : tuple or None
+        Partition fields in order, each a ``(column, transform, name)``
+        tuple of strings. ``transform`` is an Iceberg transform name
+        (``"identity"``, ``"year"``, ``"month"``, ``"day"``,
+        ``"hour"``, ``"bucket[16]"``, ``"truncate[4]"``); ``name`` is
+        the partition field name.
+    sort_by : tuple or None
+        Sort fields in order, each a ``(column, direction)`` tuple;
+        ``direction`` is ``"asc"`` or ``"desc"``.
+    properties : dict of str to (str or None), or None
+        Properties the table must have. A ``None`` value asks for the
+        property to be removed. Properties not listed are left alone.
+    """
+
+    partition_by: tuple[tuple[str, str, str], ...] | None = None
+    sort_by: tuple[tuple[str, str], ...] | None = None
+    properties: dict[str, str | None] | None = None
+
+    def is_empty(self) -> bool:
+        """Return ``True`` when no part of the layout is given."""
+        return self.partition_by is None and self.sort_by is None and self.properties is None
+
+    @classmethod
+    def from_mapping(cls, data: Any) -> TableLayout:
+        """
+        Build a layout from parsed YAML or an equivalent ``dict``.
+
+        Parameters
+        ----------
+        data : mapping
+            May hold ``partition_by``, ``sort_by`` and ``properties``;
+            other keys (a schema contract's ``columns`` and ``strict``,
+            for example) are ignored, so one file can describe a
+            table's schema and its layout::
+
+                partition_by:
+                  - column: order_date
+                    transform: day        # default: identity
+                    name: order_day       # default: order_date_day
+                sort_by:
+                  - customer_id           # ascending
+                  - column: order_id
+                    direction: desc
+                properties:
+                  write.target-file-size-bytes: "134217728"
+                  obsolete.key: null      # remove it
+
+        Returns
+        -------
+        TableLayout
+            The layout; parts whose key is absent are ``None``.
+
+        Raises
+        ------
+        ValueError
+            If *data* is not a mapping, a part has the wrong shape, a
+            transform or direction is unknown, a partition name or sort
+            column is repeated, or ``properties`` sets
+            ``format-version`` (use
+            :meth:`MigrationContext.upgrade_format_version`).
+        """
+        from pyiceberg.transforms import UnknownTransform, parse_transform
+
+        if not isinstance(data, dict):
+            raise ValueError(f"expected a mapping at the top level, got {type(data).__name__}.")
+
+        partition_by: list[tuple[str, str, str]] | None = None
+        if "partition_by" in data:
+            partition_by = []
+            names: set[str] = set()
+            for index, item in enumerate(_layout_list(data["partition_by"], "partition_by")):
+                column, extra = _layout_item(item, f"partition_by[{index}]", ("transform", "name"))
+                text = extra.get("transform", "identity")
+                if not isinstance(text, str):
+                    raise ValueError(f"partition_by[{index}]: 'transform' must be a string.")
+                try:
+                    transform = parse_transform(text.strip().lower())
+                except Exception as exc:
+                    raise ValueError(
+                        f"partition_by[{index}]: unknown transform {text!r}."
+                    ) from exc
+                # PyIceberg parses a name it does not know into a
+                # placeholder instead of raising.
+                if isinstance(transform, UnknownTransform):
+                    raise ValueError(f"partition_by[{index}]: unknown transform {text!r}.")
+                if isinstance(transform, VoidTransform):
+                    raise ValueError(
+                        f"partition_by[{index}]: 'void' is not a transform to partition by; "
+                        "leave the field out to remove it."
+                    )
+                kind = str(transform).split("[", 1)[0]
+                default = (
+                    column
+                    if kind == "identity"
+                    else column + _PARTITION_NAME_SUFFIX.get(kind, f"_{kind}")
+                )
+                name = extra.get("name", default)
+                if not isinstance(name, str) or not name:
+                    raise ValueError(f"partition_by[{index}]: 'name' must be a non-empty string.")
+                if name in names:
+                    raise ValueError(f"partition_by: duplicate partition field name {name!r}.")
+                names.add(name)
+                partition_by.append((column, str(transform), name))
+
+        sort_by: list[tuple[str, str]] | None = None
+        if "sort_by" in data:
+            sort_by = []
+            for index, item in enumerate(_layout_list(data["sort_by"], "sort_by")):
+                column, extra = _layout_item(item, f"sort_by[{index}]", ("direction",))
+                direction = extra.get("direction", "asc")
+                if not isinstance(direction, str) or direction.lower() not in ("asc", "desc"):
+                    raise ValueError(
+                        f"sort_by[{index}]: 'direction' must be 'asc' or 'desc', got {direction!r}."
+                    )
+                if any(column == seen for seen, _ in sort_by):
+                    raise ValueError(f"sort_by: column {column!r} is listed twice.")
+                sort_by.append((column, direction.lower()))
+
+        properties: dict[str, str | None] | None = None
+        if "properties" in data:
+            raw = data["properties"]
+            if raw is None:
+                raw = {}
+            if not isinstance(raw, dict):
+                raise ValueError("'properties' must be a mapping of property name to value.")
+            properties = {}
+            for key, value in raw.items():
+                if not isinstance(key, str) or not key:
+                    raise ValueError(f"properties: {key!r} is not a property name.")
+                if key == "format-version":
+                    raise ValueError(
+                        "properties: 'format-version' is not changed as a property; call "
+                        "ctx.upgrade_format_version() in a migration."
+                    )
+                if isinstance(value, (dict, list)):
+                    raise ValueError(f"properties: the value of {key!r} must be a scalar.")
+                if isinstance(value, bool):
+                    value = "true" if value else "false"
+                properties[key] = None if value is None else str(value)
+
+        return cls(
+            partition_by=tuple(partition_by) if partition_by is not None else None,
+            sort_by=tuple(sort_by) if sort_by is not None else None,
+            properties=properties,
+        )
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> TableLayout:
+        """
+        Read a layout from a YAML file (see :meth:`from_mapping`).
+
+        Parameters
+        ----------
+        path : str or pathlib.Path
+            The file. It may be a schema contract that also carries
+            layout keys.
+
+        Returns
+        -------
+        TableLayout
+            The layout described by the file.
+
+        Raises
+        ------
+        ImportError
+            If PyYAML is not installed (the ``contracts`` extra).
+        OSError
+            If the file cannot be read.
+        ValueError
+            If the file is not valid YAML or does not describe a layout.
+        """
+        try:
+            import yaml  # type: ignore[import-untyped]
+        except ImportError:
+            raise ImportError(
+                "YAML layouts require the 'contracts' extra. "
+                "Install with: pip install 'iceberg-ops[contracts]'"
+            ) from None
+        with open(path, encoding="utf-8-sig") as fh:
+            try:
+                data = yaml.safe_load(fh)
+            except yaml.YAMLError as exc:
+                raise ValueError(f"not valid YAML: {exc}") from exc
+        return cls.from_mapping(data)
+
+
+def _layout_list(value: Any, key: str) -> list[Any]:
+    """Return *value* as a list (``None`` is the empty list)."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"'{key}' must be a list.")
+    return value
+
+
+def _layout_item(item: Any, where: str, optional: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
+    """
+    Split one ``partition_by`` / ``sort_by`` entry into its column and options.
+
+    An entry is a column name, or a mapping with ``column`` and any of
+    the *optional* keys.
+    """
+    if isinstance(item, str) and item:
+        return item, {}
+    if not isinstance(item, dict):
+        raise ValueError(f"{where} must be a column name or a mapping with a 'column' key.")
+    column = item.get("column")
+    if not isinstance(column, str) or not column:
+        raise ValueError(f"{where} needs a non-empty string 'column'.")
+    unknown = sorted(set(item) - {"column", *optional})
+    if unknown:
+        raise ValueError(f"{where} has unknown key(s): {', '.join(map(str, unknown))}.")
+    return column, {key: item[key] for key in optional if key in item}
+
+
+def layout_diff_to_ops(
+    *,
+    table: Any,
+    layout: TableLayout,
+    rename_hints: dict[str, str] | None = None,
+    target_columns: Iterable[str] = (),
+) -> list[MigrationOp]:
+    """
+    Compute the ops that give *table* the partitioning, sort order and
+    properties of *layout*.
+
+    The by-name counterpart of :func:`spec_diff_to_ops`,
+    :func:`sort_order_diff_to_ops` and :func:`properties_diff_to_ops`,
+    for a layout written in a file. Parts of the layout that are
+    ``None`` produce no ops.
+
+    Parameters
+    ----------
+    table : pyiceberg.table.Table
+        The existing table.
+    layout : TableLayout
+        The layout the table should have.
+    rename_hints : dict of str to str, optional
+        Column renames the same revision makes (``old -> new``). The
+        layout names columns as they are after the renames.
+    target_columns : iterable of str, optional
+        Columns the same revision adds, which the layout may name.
+
+    Returns
+    -------
+    list of MigrationOp
+        ``remove_partition_field`` ops, then ``add_partition_field``
+        ops, then at most one ``set_sort_order`` op (with the previous
+        order in ``old_sort_fields`` when it can be written the same
+        way, so the downgrade can restore it), then the property ops.
+
+    Raises
+    ------
+    ValueError
+        If the layout names a column the table will not have, a
+        transform cannot be applied to its column's type, or a
+        partition field keeps its name but changes its column or
+        transform (give the new field another name).
+    """
+    from pyiceberg.transforms import parse_transform
+
+    schema = table.schema()
+    renames = rename_hints or {}
+    current_names = {renames.get(name, name) for name in schema.column_names}
+    known = current_names | set(target_columns)
+
+    def column_after(source_id: int) -> str:
+        name = schema.find_column_name(source_id)
+        return renames.get(name, name) if name is not None else f"<field {source_id}>"
+
+    def check_column(column: str, where: str) -> None:
+        if column not in known:
+            raise ValueError(f"{where} names column {column!r}, which the table will not have.")
+
+    ops: list[MigrationOp] = []
+
+    if layout.partition_by is not None:
+        current_fields = {
+            f.name: (column_after(f.source_id), f.transform)
+            for f in table.spec().fields
+            if not isinstance(f.transform, VoidTransform)
+        }
+        target_fields = {
+            name: (column, parse_transform(text)) for column, text, name in layout.partition_by
+        }
+        originals = {new: old for old, new in renames.items()}
+        for name, (column, transform) in target_fields.items():
+            check_column(column, f"partition field {name!r}")
+            if column in current_names:
+                source_type = schema.find_field(originals.get(column, column)).field_type
+                if not transform.can_transform(source_type):
+                    raise ValueError(
+                        f"partition field {name!r}: transform {transform} cannot be applied "
+                        f"to column {column!r} of type {source_type}."
+                    )
+            existing = current_fields.get(name)
+            if existing is not None and existing != (column, transform):
+                if existing[1] != transform:
+                    change = f"{existing[1]} -> {transform}"
+                else:
+                    change = f"source column {existing[0]!r} -> {column!r}"
+                raise ValueError(
+                    f"partition field {name!r} changes {change}; autogenerate cannot evolve "
+                    "a field in place; give the new field another name."
+                )
+        ops.extend(
+            MigrationOp(kind="remove_partition_field", args={"partition_name": name})
+            for name in current_fields
+            if name not in target_fields
+        )
+        ops.extend(
+            MigrationOp(
+                kind="add_partition_field",
+                args={
+                    "source_column": column,
+                    "transform_source": _transform_to_source(transform),
+                    "partition_name": name,
+                },
+            )
+            for name, (column, transform) in target_fields.items()
+            if name not in current_fields
+        )
+
+    if layout.sort_by is not None:
+        target_sort = [tuple(pair) for pair in layout.sort_by]
+        for column, _direction in target_sort:
+            check_column(column, "sort_by")
+        simple: list[tuple[str, str]] = []
+        expressible = True
+        for f in table.sort_order().fields:
+            ascending = f.direction == SortDirection.ASC
+            default_nulls = NullOrder.NULLS_FIRST if ascending else NullOrder.NULLS_LAST
+            if not isinstance(f.transform, IdentityTransform) or f.null_order != default_nulls:
+                # Not expressible as (column, direction): it differs from
+                # any layout, and the downgrade cannot restore it.
+                expressible = False
+                break
+            simple.append((column_after(f.source_id), "asc" if ascending else "desc"))
+        current_sort = simple if expressible else None
+        if current_sort != target_sort:
+            # The generated downgrade undoes the ops in reverse, so it
+            # restores the sort order before it undoes any rename: the
+            # previous order is recorded with the names after the renames.
+            ops.append(
+                MigrationOp(
+                    kind="set_sort_order",
+                    args={"sort_fields": target_sort, "old_sort_fields": current_sort},
+                )
+            )
+
+    if layout.properties is not None:
+        current_props = dict(table.properties)
+        target_props = dict(current_props)
+        for key, value in layout.properties.items():
+            if value is None:
+                target_props.pop(key, None)
+            else:
+                target_props[key] = value
+        ops.extend(properties_diff_to_ops(current=current_props, target=target_props))
+
+    return ops
+
+
+# ===========================================================================
 # Migration-body renderer
 # ===========================================================================
 
@@ -1126,16 +1569,21 @@ def _render_remove_partition_field(op: MigrationOp) -> tuple[_Side, _Side]:
 
 
 def _render_set_sort_order(op: MigrationOp) -> tuple[_Side, _Side]:
-    fields_repr = ", ".join(repr((col, direction)) for col, direction in op.args["sort_fields"])
-    return (
-        [
+    def call(sort_fields: list[tuple[str, str]]) -> list[str]:
+        fields_repr = ", ".join(repr((col, direction)) for col, direction in sort_fields)
+        return [
             "ctx.replace_sort_order(",
             "    target_table,",
             f"    sort_fields=[{fields_repr}],",
             ")",
-        ],
-        _Blocked("set_sort_order cannot be reversed: the previous sort order is not recorded"),
-    )
+        ]
+
+    previous = op.args.get("old_sort_fields")
+    if previous is None:
+        return call(op.args["sort_fields"]), _Blocked(
+            "set_sort_order cannot be reversed: the previous sort order is not recorded"
+        )
+    return call(op.args["sort_fields"]), call(previous)
 
 
 def _render_set_property(op: MigrationOp) -> tuple[_Side, _Side]:
@@ -1333,6 +1781,9 @@ Migration $version - $doc_description.
      whose table already had it. Review downgrade() before rolling back
      a namespace whose table differed from the one that was diffed.
    * Nullability and doc changes on existing columns are not emitted.
+   * ``risk`` is worked out from the generated steps. If you edit them,
+     keep it true: ``migrate`` asks for ``--allow-destructive`` only
+     when it says ``"destructive"``.
    * Renames are emitted only for explicit rename hints
      (``--rename-hint old:new``); otherwise a rename appears as a drop
      plus an add.
@@ -1346,6 +1797,7 @@ from iceberg_ops.migration import BaseMigration, MigrationContext
 class Migration(BaseMigration):
     version = $version_literal
     description = $description_literal
+    risk = $risk_literal
 
     def upgrade(self, ctx: MigrationContext) -> None:
 $upgrade_body
@@ -1409,6 +1861,7 @@ def render_migration_file(
         doc_description=_docstring_text(description),
         version_literal=repr(version),
         description_literal=repr(description),
+        risk_literal=repr(ops_risk(ops)),
         imports=imports_block,
         upgrade_body=upgrade_body,
         downgrade_body=downgrade_body,
@@ -1480,9 +1933,127 @@ def write_autogenerated_revision(
     return str(path.resolve())
 
 
+# ===========================================================================
+# One call for a front-end: diff a table and report what was found
+# ===========================================================================
+
+
+@dataclass(frozen=True)
+class RevisionPlan:
+    """
+    What autogenerate found when it compared a table with a target.
+
+    Attributes
+    ----------
+    ops : list of MigrationOp
+        The ops to render: schema ops first, then partitioning, sort
+        order and properties.
+    kept_columns : list of str
+        Table columns a non-strict contract does not list; they are
+        kept.
+    ignored_changes : list of str
+        Differences autogenerate does not act on (nullability and docs
+        of existing columns, and new required columns, which are added
+        as optional).
+    uncompared_columns : list of str
+        Nested columns a ``pa.Schema`` target could not be compared on.
+    upgrade_blockers : list of str
+        Reasons the generated ``upgrade()`` raises until it is edited.
+    downgrade_blockers : list of str
+        Reasons the generated ``downgrade()`` raises until it is edited.
+    risk : str
+        The highest risk class among the ops; the generated file
+        declares it as ``Migration.risk``.
+    """
+
+    ops: list[MigrationOp]
+    kept_columns: list[str]
+    ignored_changes: list[str]
+    uncompared_columns: list[str]
+    upgrade_blockers: list[str]
+    downgrade_blockers: list[str]
+    risk: str = "safe"
+
+
+def diff_table(
+    table: Any,
+    target: pa.Schema | IcebergSchema | SchemaContract,
+    *,
+    rename_hints: dict[str, str] | None = None,
+    layout: TableLayout | None = None,
+) -> RevisionPlan:
+    """
+    Compare an existing table with a target schema and, optionally, a
+    target layout.
+
+    This is what ``iceberg-ops revision --autogenerate`` runs; pass the
+    returned ``ops`` to :func:`write_autogenerated_revision`.
+
+    Parameters
+    ----------
+    table : pyiceberg.table.Table
+        The existing table. Its partition spec, sort order and format
+        version are used to block steps that would fail at migrate
+        time.
+    target : pa.Schema, pyiceberg.schema.Schema or SchemaContract
+        The schema the table should have.
+    rename_hints : dict of str to str, optional
+        ``old -> new`` column renames; without a hint a renamed column
+        is a drop and an add.
+    layout : TableLayout, optional
+        Partitioning, sort order and properties the table should have.
+        Default: only the schema is compared.
+
+    Returns
+    -------
+    RevisionPlan
+        The ops and the notes a front-end shows with them.
+
+    Raises
+    ------
+    ValueError
+        If the target cannot be compared (see
+        :func:`schema_diff_to_ops` and :func:`layout_diff_to_ops`).
+    TypeError
+        If *target* is not a supported schema object.
+    """
+    current = table.schema()
+    ops = schema_diff_to_ops(
+        current=current,
+        target=target,
+        rename_hints=rename_hints,
+        format_version=table.format_version,
+        spec=table.spec(),
+        sort_order=table.sort_order(),
+    )
+    if layout is not None and not layout.is_empty():
+        ops = ops + layout_diff_to_ops(
+            table=table,
+            layout=layout,
+            rename_hints=rename_hints,
+            target_columns=_target_names(target),
+        )
+    upgrade_blockers, downgrade_blockers = _blocking_reasons(ops)
+    return RevisionPlan(
+        ops=ops,
+        kept_columns=_unlisted_columns_kept(current, target, rename_hints),
+        ignored_changes=_ignored_attribute_changes(current, target, rename_hints),
+        uncompared_columns=_uncompared_nested_columns(current, target, rename_hints),
+        upgrade_blockers=upgrade_blockers,
+        downgrade_blockers=downgrade_blockers,
+        risk=ops_risk(ops),
+    )
+
+
 __all__ = [
     "MigrationOp",
     "MigrationOpKind",
+    "RevisionPlan",
+    "TableLayout",
+    "diff_table",
+    "layout_diff_to_ops",
+    "op_risk",
+    "ops_risk",
     "properties_diff_to_ops",
     "render_migration_body",
     "render_migration_file",

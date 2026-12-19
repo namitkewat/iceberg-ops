@@ -17,9 +17,10 @@ same options and help text as ``iceberg-ops COMMAND --help``.
 
 The commands fall into three groups:
 
-* **Project commands** -- ``status``, ``current``, ``migrate``,
-  ``rollback``, ``stamp``, ``history``, ``plan``. They need a catalog
-  and ``--namespace``, from flags or the config file.
+* **Project commands** -- ``status``, ``current``, ``plan``,
+  ``migrate``, ``rollback``, ``stamp``, ``history``, ``check`` and
+  ``repair``. They need a catalog and ``--namespace``, from flags or the
+  config file.
 * **Scaffolding** -- ``init`` and ``revision`` need no catalog.
   ``revision --autogenerate`` does, because it loads the existing table
   (see :doc:`autogenerate`).
@@ -107,8 +108,11 @@ Exit codes
      - A runtime failure, reported as one ``Error:`` line instead of a
        traceback: the catalog cannot be opened (missing extra, missing
        property, connection, permission or server error), a table or
-       namespace is missing, a commit conflicts, a migration fails or
-       cannot be loaded, a ``downgrade()`` raises
+       namespace is missing, a commit conflicts, another run holds a
+       claim in the namespace (see :doc:`schema_migrations`), a
+       pending migration is destructive and ``migrate`` was run without
+       ``--allow-destructive``, a migration fails or cannot be loaded,
+       a ``downgrade()`` raises
        ``NotImplementedError``, a checkpoint is corrupt or already
        completed, a revision file already exists, or ``migrate-data
        --verify partition_hash`` runs on a destination with
@@ -120,13 +124,52 @@ Exit codes
      - A usage error: an unknown or malformed option, a bad config file,
        a missing catalog or ``--namespace``, a missing migrations
        directory, a ``--target`` that names no discovered migration,
-       ``rollback --steps`` combined with ``--target``, a source and
+       ``rollback --steps`` combined with ``--target``, ``repair``
+       without ``--release-claims`` or ``--checksums``, a source and
        destination that are the same table in ``migrate-data``, an
        invalid Polaris token in ``run-policies``, or, for
        ``revision --autogenerate``, a target table that does not exist
-       or a target schema that cannot be read or compared. Also
-       returned when ``migrate-data --verify`` reports a mismatch and
-       when ``run-policies`` has at least one failed policy.
+       or a target schema that cannot be read or compared.
+   * - ``3``
+     - ``check`` found something: a pending, failed or out-of-order
+       migration, an applied version without a migration file, an
+       applied migration file edited since, or a version claimed by a
+       run that has not recorded a result.
+   * - ``4``
+     - ``migrate-data --verify`` reports that source and destination
+       differ.
+   * - ``5``
+     - ``run-policies`` has at least one policy that failed or could
+       not be read.
+
+Output format and logging
+-------------------------
+
+The project commands (``status``, ``current``, ``plan``, ``migrate``,
+``rollback``, ``stamp``, ``history``, ``check`` and ``repair``) print a
+text report.
+With the global option ``--format json`` they print one JSON document
+on standard output instead, the ``to_dict()`` form of the result object
+the Python API returns; errors still go to standard error with the exit
+codes above.
+
+.. code-block:: bash
+
+   iceberg-ops --catalog sqlite --namespace sales --format json status
+   iceberg-ops --catalog sqlite --namespace sales check --allow-pending
+
+``-v`` logs progress to standard error and ``-vv`` adds debug detail.
+
+``history`` prints one line per attempt (a version that failed and was
+then applied has two), with who ran it; ``status`` shows the current
+state of each version. ``repair`` fixes the history after a run that
+died (``--release-claims``) or an intended edit to an applied migration
+(``--checksums``); it runs no migration. Both are described in
+:doc:`schema_migrations`.
+
+Set ``ICEBERG_OPS_APPLIED_BY`` to choose what the history records as the
+author of a run (default ``<user>@<host>``), for example the name of the
+pipeline job.
 
 ``--target`` takes a migration version with or without leading zeros
 (``2`` means ``0002``); ``rollback --target 0`` rolls back every

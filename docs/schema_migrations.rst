@@ -102,6 +102,21 @@ declared from an Arrow type can also be written with it:
   the table first and then call ``update_partition_spec`` /
   ``replace_sort_order``.
 * ``ctx.drop_table_if_exists(identifier)``
+* ``ctx.rename_table(identifier, new_identifier)`` -- rename a table or
+  move it to another namespace (created if missing). Idempotent: when
+  the old name is gone and the new one exists, nothing is done. The
+  table's files do not move.
+* ``ctx.upgrade_format_version(identifier, format_version)`` -- upgrade
+  the table's Iceberg format version. Idempotent and **irreversible**:
+  the ``downgrade()`` should raise ``NotImplementedError``. PyIceberg
+  0.12 writes versions 1 and 2, so 3 is refused.
+* ``ctx.create_tag(identifier, tag_name, *, snapshot_id=None,
+  max_ref_age_ms=None)`` -- name a snapshot (the current one by
+  default) so the state before a change stays readable and is kept by
+  snapshot expiry. It never moves an existing tag, so a re-run after a
+  partial failure keeps the tag on the original snapshot. Returns
+  whether the tag was created. ``ctx.remove_tag(identifier, tag_name)``
+  is the reverse. An empty table has no snapshot to tag.
 * ``ctx.load_table(identifier)``
 * ``ctx.qualified(name)`` -- returns ``"<namespace>.<name>"``; a name
   that already contains a dot is returned unchanged.
@@ -125,6 +140,23 @@ declared from an Arrow type can also be written with it:
 * ``ctx.delete_column_if_exists(identifier, column_name)`` -- the
   idempotent form: a column that is already gone is skipped, so a
   re-run ``upgrade()`` does not fail on it.
+* ``ctx.make_column_optional(identifier, column_name)`` -- let a
+  required column accept nulls. Idempotent. There is no safe way back
+  (Iceberg does not check for nulls when a column becomes required), so
+  the ``downgrade()`` should raise ``NotImplementedError``.
+* ``ctx.set_identifier_fields(identifier, *column_names)`` -- declare
+  the columns that identify a row (not enforced as unique). Replaces the
+  current set; no names clears it. The columns must be required.
+* ``ctx.move_column(identifier, column_name, *, first=False,
+  before=None, after=None)`` -- change the column order; exactly one
+  position must be given. Data files are not rewritten.
+
+Not offered: adding a **required** column and column **default
+values**. Both need Iceberg format version 3 (a required column can only
+be added to a table with rows if it has a default), and PyIceberg 0.12
+cannot write version 3 tables. It does accept a default on a version 2
+table, where other engines do not read it, so iceberg-ops does not pass
+defaults through. Add the column as optional and backfill it.
 
 **Partition spec evolution**
 
@@ -414,18 +446,52 @@ Migration history
 
 The runner records history in the ``_iceberg_ops.migration_history``
 Iceberg table of the same catalog (the meta-namespace is
-configurable). It holds one row per ``(version, namespace)`` with the
-latest status (``applied``, ``rolled_back`` or ``failed``, plus the
-error text for a failure). Earlier states are not kept as rows; they
-stay readable by time travel on the history table until its snapshots
-expire. The table property ``iceberg-ops.history-format`` records the
-layout of the table (``1`` in this release; a table written by 0.1.0
-has no such property and gets it on the next history write). A release
-that meets a higher number than it knows refuses to read or write the
-history instead of misreading it. ``plan``, ``status`` and ``history``
-only read the catalog: they do not create the namespace or the table,
-which are created on the first write. ``plan`` and ``status`` still
-import every migration file (see :ref:`migration-trust-model`).
+configurable). The table holds **one row per attempt** to run a
+version:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 78
+
+   * - Column
+     - Meaning
+   * - ``version``, ``namespace``, ``description``
+     - The migration and the namespace it was run for.
+   * - ``attempt``
+     - 1, 2, 3, ... within the version.
+   * - ``operation``
+     - ``upgrade``, ``downgrade``, ``stamp`` or ``repair``.
+   * - ``status``
+     - ``claimed`` while the attempt runs, then ``applied``,
+       ``rolled_back`` or ``failed``.
+   * - ``error``
+     - ``<ExceptionType>: <message>`` of a failed attempt (no
+       traceback), up to 2,000 characters.
+   * - ``started_at``, ``applied_at``, ``duration_ms``
+     - When the attempt was claimed, when its status last changed, and
+       the time between the two.
+   * - ``checksum``
+     - SHA-256 of the migration file at the time (see `Checksums`_).
+   * - ``tool_version``, ``applied_by``
+     - The iceberg-ops release and who ran the attempt.
+
+A version that failed and was applied on the second try has two rows; a
+rollback adds a third. The *current* status of a version, which
+``status`` shows and ``migrate`` acts on, is the status of its latest
+attempt. A ``downgrade()`` that fails is recorded but does not change
+it: the version stays applied. ``iceberg-ops history`` (or
+``runner.history()``) lists every attempt.
+
+``applied_by`` is ``<user>@<host>`` of the process unless the
+``ICEBERG_OPS_APPLIED_BY`` environment variable (or
+``MigrationRunner(applied_by=...)``) names something else, a pipeline
+run for example. Everyone who can read the catalog can read the history
+table, this column included.
+
+``plan``, ``status``, ``check`` and ``history`` only read the catalog:
+they do not create the namespace or the table, which are created on the
+first write. ``plan``, ``status`` and ``check`` still import every
+migration file (see :ref:`migration-trust-model`).
 
 ``stamp`` records versions as applied without running ``upgrade()``,
 to adopt iceberg-ops on tables that already exist. It does not check
@@ -437,25 +503,103 @@ tables). Both take ``--dry-run`` (``dry_run=True`` from Python), which
 lists the versions they would act on and changes nothing; ``plan`` does
 the same for ``migrate``.
 
+Upgrading from 0.3 or earlier
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Releases up to 0.3 kept one row per version in a six-column table. The
+table property ``iceberg-ops.history-format`` records which layout a
+table has: ``1`` for that one (a table written by 0.1.0 has no such
+property and is layout 1 as well), ``2`` for the one described above.
+
+This release reads a layout-1 table as it is. The first command that
+writes history (``migrate``, ``rollback``, ``stamp``, ``repair``)
+upgrades the table in place, in one commit: the new columns are added,
+the property becomes ``2``, and the existing rows are kept, each as
+attempt 1 of its version with the new columns empty. Nothing needs to
+be run by hand.
+
+The upgrade is one-way. Releases 0.2 and 0.3 refuse a layout-2 table
+(``HistoryFormatError``) and 0.1.0 does not know about layouts at all,
+so move every job that runs migrations against a catalog to the new
+release together. A release that meets a higher layout than it knows
+refuses to read or write the history instead of misreading it.
+
 Concurrent runs
 ---------------
 
-Concurrent runs are not guarded. Two ``migrate`` runs for one
-namespace can both execute ``upgrade()`` for the same version; the
-second run to record history raises
-``iceberg_ops.history.ConcurrentMigrationError`` (also importable from
-``iceberg_ops.runner``), and history keeps one row per
-``(version, namespace)`` instead of a duplicate. That run's
-``upgrade()`` may already have executed, so ``upgrade()`` must be
-idempotent.
+A run **claims** each version before it runs it. ``migrate`` writes the
+attempt row with status ``claimed``, calls ``upgrade()``, then sets the
+row to ``applied`` or ``failed``; ``rollback`` does the same around
+``downgrade()``. The claim is written with a commit that fails if any
+other process changed the history of the same version first, so:
 
-When a migration's own commit conflicts with a concurrent commit, the
-runner raises ``ConcurrentMigrationError`` and records nothing for
-that version, so the other run's history row is not overwritten.
+* of two runs that reach the same version at the same moment, one gets
+  the claim and the other raises
+  ``iceberg_ops.history.ConcurrentMigrationError`` (also importable from
+  ``iceberg_ops.runner``) **before** its ``upgrade()`` is called;
+* a run that starts while another run holds a claim anywhere in the
+  namespace refuses to start, with the same error, naming who holds the
+  claim and since when;
+* a ``migrate`` and a ``rollback`` that claim different versions at the
+  same moment both look at the namespace again after claiming; whichever
+  sees the other's claim withdraws its own and raises.
 
-Run migrations for a namespace from one job at a time (for example a
-CI concurrency group), or put an external lock in front of the
-runner. Runners for different namespaces can share the history table.
+Runners for different namespaces can share the history table and do
+not block each other.
+
+A claim is not a lease and does not expire. If the process is killed
+between the claim and the result (an out-of-memory kill, a cancelled CI
+job that is not given time to clean up, a lost network), the row stays
+``claimed`` and every later run of the namespace refuses to start.
+``status`` shows the version as ``[claimed]`` and ``check`` fails on it.
+Once you are sure the other run is gone, release the claim:
+
+.. code-block:: bash
+
+   iceberg-ops repair --release-claims --dry-run   # show what would be released
+   iceberg-ops repair --release-claims
+
+The released attempt is recorded as failed, so ``migrate`` runs the
+version again. Its ``upgrade()`` may have partly run the first time,
+which is why ``upgrade()`` must be idempotent. A released rollback
+leaves the version applied. If the other run was in fact still alive,
+its result is not recorded: it raises ``ConcurrentMigrationError`` when
+it tries.
+
+An exception or Ctrl-C inside ``upgrade()`` does not leave a claim: the
+runner records the attempt as failed on its way out. When a migration's
+own commit conflicts with a concurrent commit to a user table, the
+attempt is recorded as failed and the runner raises
+``ConcurrentMigrationError``.
+
+Checksums
+---------
+
+When a version is applied or stamped, the runner records the SHA-256 of
+its migration file, computed with every line ending normalised to LF so
+that a Windows checkout and a Linux one agree. If the file changes
+afterwards:
+
+* ``status`` marks the version ``(file changed since applied)``, and
+  ``StatusResult.edited`` lists it;
+* ``check`` fails (exit status 3);
+* ``migrate`` prints a warning and carries on. The applied version is
+  not run again.
+
+An applied migration describes what was done to the tables, so the
+usual answer to a change is a new migration. Where the edit changes
+nothing that matters (a comment, a formatter run), accept it:
+
+.. code-block:: bash
+
+   iceberg-ops repair --checksums --dry-run   # list the edited versions
+   iceberg-ops repair --checksums 0003        # accept the edit to 0003
+
+This adds a ``repair`` attempt carrying the file's current checksum; the
+earlier rows keep theirs. Editing a migration that is *not* applied
+(pending, failed or rolled back) needs no repair: the checksum is taken
+when it is applied. Versions applied by a release up to 0.3 have no
+recorded checksum and are never reported as edited.
 
 .. _migration-trust-model:
 
@@ -533,9 +677,123 @@ Python, against a throwaway in-memory catalog:
    runner = MigrationRunner(catalog, namespace="sales", migrations_dir=str(migrations_dir))
 
    runner.plan()  # writes nothing to the catalog, but imports every migration file
-   runner.migrate()  # applies 0001 to sales.orders
-   runner.status()
+   result = runner.migrate()  # applies 0001 to sales.orders
+   assert [m.version for m in result.applied] == ["0001"]
+   status = runner.status()
+   assert not status.pending and not status.failed
    runner.rollback(steps=1)  # runs 0001's downgrade()
+
+Every command prints its report and returns it as a result object from
+``iceberg_ops.results`` (``StatusResult``, ``PlanResult``,
+``MigrateResult``, ``RollbackResult``, ``StampResult``,
+``RepairResult``, ``HistoryResult``), each with a ``to_dict()`` for
+JSON. Pass
+``echo=None`` to ``MigrationRunner`` to run silently, or any callable
+to receive the report lines. When a migration fails, ``migrate()``
+raises ``MigrationFailedError`` (a ``RuntimeError``) whose ``applied``
+attribute lists what the run applied before the failure.
+
+Risk classes and destructive migrations
+---------------------------------------
+
+A migration can say what running it puts at stake, with a ``risk``
+class attribute:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - ``risk``
+     - Meaning
+   * - ``"safe"``
+     - ``downgrade()`` restores the previous state: an added or renamed
+       column, an added partition field, a property change.
+   * - ``"irreversible"``
+     - Nothing is lost, but ``downgrade()`` cannot restore the previous
+       state: a widened type, a removed partition field, a column made
+       optional, a format upgrade.
+   * - ``"destructive"``
+     - Data stops being reachable: a dropped column or table.
+
+.. code-block:: python
+
+   # illustrative
+   class Migration(BaseMigration):
+       version = "0007"
+       description = "drop the legacy status column"
+       risk = "destructive"
+
+``plan`` shows the class next to each pending migration. ``migrate``
+refuses a run that includes a pending ``"destructive"`` migration,
+before it applies anything (the safe migrations in front of it
+included), and raises ``DestructiveMigrationError``. Review the
+migration, then run it deliberately:
+
+.. code-block:: bash
+
+   iceberg-ops plan
+   iceberg-ops migrate --allow-destructive
+
+From Python that is ``runner.migrate(allow_destructive=True)``. A
+deploy job that never passes the flag therefore cannot drop a column
+unattended.
+
+Generated migrations declare their class, worked out from their steps
+(see :doc:`autogenerate`). In a hand-written migration the attribute is
+optional: a migration without it is shown with no class and runs as
+before. The declaration is the author's statement, not something the
+runner verifies, so a hand-written ``ctx.delete_column(...)`` is only
+guarded if its migration says ``risk = "destructive"``. ``rollback`` is
+not guarded: undoing a migration is always a deliberate act, and
+``rollback --dry-run`` shows what it would undo.
+
+Checking in CI
+--------------
+
+``iceberg-ops check`` is a gate for pipelines. It writes nothing and
+exits 3 when the namespace is not in step with the migration files:
+
+* a migration is pending (never applied, failed or rolled back);
+* a migration's latest attempt failed;
+* a pending migration has a lower version than an applied one, which
+  usually means a branch with an older number was merged late;
+* an applied version has no migration file any more;
+* the file of an applied migration was edited after it was applied (see
+  `Checksums`_);
+* a version is claimed by a run that has not recorded a result (see
+  `Concurrent runs`_): a deploy is still running, or one died.
+
+After a deploy, ``check`` should pass. On a pull request, where new
+migrations are expected, use ``check --allow-pending``: the other
+checks still apply. Like ``status``, ``check`` imports the migration
+files (see `Trust model`_). From Python, the same questions are
+properties of ``runner.status()``: ``pending``, ``failed``,
+``out_of_order``, ``missing_files``, ``edited`` and ``claimed``.
+
+A job for a pull request and one for after the deploy:
+
+.. code-block:: yaml
+
+   # .github/workflows/migrations.yml (excerpt)
+   jobs:
+     check:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/checkout@v7
+         - uses: actions/setup-python@v7
+           with:
+             python-version: "3.12"
+         - run: pip install iceberg-ops
+         # On a pull request: new migrations are expected.
+         - run: iceberg-ops check --allow-pending
+           if: github.event_name == 'pull_request'
+         # After the deploy job: everything must be applied.
+         - run: iceberg-ops check
+           if: github.event_name != 'pull_request'
+
+The catalog and namespace come from ``iceberg-ops.yaml`` in the
+repository; credentials come from the job's environment (see
+:doc:`cli`).
 
 Schema contracts
 ----------------

@@ -18,6 +18,7 @@ Schema migrations
 
    migration
    runner
+   results
    history
    scaffolding
    autogen

@@ -58,7 +58,7 @@ ILLUSTRATIVE = "# illustrative"
 _PATH_HEADER = re.compile(r"^#\s+(?P<path>[\w.-]+(?:/[\w.-]+)*\.(?:py|ya?ml))\s*$")
 
 # Subcommands the docs announce as planned (README "Next up", ROADMAP).
-PLANNED_COMMANDS = {"check"}
+PLANNED_COMMANDS: set[str] = set()
 # Tokens that mark a usage synopsis such as "iceberg-ops COMMAND --help".
 _SYNOPSIS_WORDS = {"COMMAND", "OPTIONS", "GLOBAL"}
 # An upper-case placeholder for a value, such as N, V, PATH or SRC:DST.

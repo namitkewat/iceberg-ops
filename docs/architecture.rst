@@ -135,24 +135,29 @@ user's catalog under a meta-namespace (default ``_iceberg_ops``):
 .. code-block:: text
 
    _iceberg_ops.migration_history
-     version, namespace, description, applied_at, status, error
+     version, namespace, description, applied_at, status, error,
+     attempt, operation, started_at, duration_ms, checksum,
+     tool_version, applied_by
 
-The table holds one row per ``(version, namespace)`` with the latest
-status (``applied``, ``rolled_back`` or ``failed``). Earlier states are
-readable by time travel on the history table until its snapshots
-expire. The meta-namespace and the table are created by the first
-write; ``plan``, ``status`` and ``history`` do not create them.
+The table holds one row per attempt to run a version (status
+``claimed``, ``applied``, ``rolled_back`` or ``failed``); the latest
+attempt decides the version's current status. The meta-namespace and
+the table are created by the first write; ``plan``, ``status``,
+``check`` and ``history`` do not create them. A table written by a
+release up to 0.3 (one row per version, six columns) is upgraded in
+place by the first write; see :doc:`schema_migrations`.
 
 Keeping history in the catalog means it moves with the data and needs
 no separate database to back up. The Python API can use another
 meta-namespace through ``MigrationRunner(meta_namespace=...)``; the CLI
 always uses ``_iceberg_ops``.
 
-Concurrent runs against one namespace are not guarded: run one
-migration job per namespace. If two ``migrate`` runs overlap, both can
-execute ``upgrade()``; the second one to record history raises
-``ConcurrentMigrationError`` and the history keeps one row per version
-and namespace. See :doc:`compatibility`.
+Concurrent runs against one namespace exclude each other through the
+history table: a run writes a ``claimed`` row for a version before it
+calls ``upgrade()`` or ``downgrade()``, with a write that fails if
+another process changed the same version first. The run that does not
+get the claim raises ``ConcurrentMigrationError`` and runs nothing. See
+:doc:`compatibility`.
 
 Namespace-scoped runner
 -----------------------

@@ -178,7 +178,7 @@ class TestGeneratedSourceIsSafe:
         status = _cli("status")
         assert status.exit_code == 0, status.output
 
-        migrate = _cli("migrate")
+        migrate = _cli("migrate", "--allow-destructive")
         assert migrate.exit_code == 0, migrate.output
         assert "INJECTED" not in migrate.output
         assert _columns(project, "sales.orders") == ["id", 'say "hi" a\\b']

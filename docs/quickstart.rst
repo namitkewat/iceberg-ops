@@ -128,6 +128,7 @@ Review it before running it. Its migration class reads:
    class Migration(BaseMigration):
        version = '0002'
        description = 'rename total, add status'
+       risk = 'safe'
 
        def upgrade(self, ctx: MigrationContext) -> None:
            target_table = 'orders'
@@ -144,7 +145,9 @@ Review it before running it. Its migration class reads:
 Without the ``--rename-hint``, the rename would appear as a drop plus an
 add. A step that cannot be undone, such as a column drop, would make the
 generated ``downgrade()`` raise ``NotImplementedError`` before any step
-runs. See :doc:`autogenerate`.
+runs, and the file would declare ``risk = 'destructive'``: ``migrate``
+then refuses to run it unless you pass ``--allow-destructive``. See
+:doc:`autogenerate`.
 
 Run migrations -- CLI
 ---------------------
@@ -158,9 +161,10 @@ Run migrations -- CLI
    iceberg-ops --catalog sqlite --db-path demo.db --warehouse warehouse --namespace sales history
 
 ``rollback`` undoes one migration; ``--steps N`` or ``--target 0001``
-goes further back. ``history`` prints the latest recorded status of each
-version. ``status``, ``plan`` and ``history`` only print, and exit 0
-even when a migration is recorded as failed.
+goes further back. ``history`` prints every recorded attempt, one line
+each. ``status``, ``plan`` and ``history`` only print, and exit 0 even
+when a migration is recorded as failed; ``check`` is the command that
+fails a pipeline.
 
 To drop the flags, put them in ``iceberg-ops.yaml``. Relative paths in
 the file resolve against the directory that holds it:

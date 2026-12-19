@@ -64,6 +64,7 @@ they execute after the encoding fix.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import re
@@ -101,6 +102,14 @@ _CONFIG_KEYS = (
 
 _TRACEBACK_ENV = "ICEBERG_OPS_TRACEBACK"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+# Exit statuses. 1 and 2 are Click's: a failure while running, and a
+# usage error. The others let a script tell the remaining outcomes apart.
+EXIT_FAILURE = 1
+EXIT_USAGE = 2
+EXIT_CHECK_FAILED = 3  # check: pending, failed, out-of-order or missing migrations
+EXIT_VERIFY_MISMATCH = 4  # migrate-data --verify: source and destination differ
+EXIT_POLICY_FAILED = 5  # run-policies: a policy failed or could not be read
 
 # Subcommands that take their own catalog options and never read the
 # config file.
@@ -406,7 +415,9 @@ def _catalog_from_ctx(ctx_obj: dict[str, Any]) -> Catalog:
     )
 
 
-def _build_runner(ctx_obj: dict[str, Any], *, need_migrations: bool = True) -> Any:
+def _build_runner(
+    ctx_obj: dict[str, Any], *, need_migrations: bool = True, echo: bool = True
+) -> Any:
     """
     Build a ``MigrationRunner`` from the shared CLI context.
 
@@ -417,6 +428,9 @@ def _build_runner(ctx_obj: dict[str, Any], *, need_migrations: bool = True) -> A
     need_migrations : bool, optional
         Require the migrations directory to exist. ``history`` passes
         False because it only reads the catalog. Default True.
+    echo : bool, optional
+        Let the runner print its text report. Ignored (the runner is
+        silent) with ``--format json``. Default True.
 
     Returns
     -------
@@ -444,11 +458,21 @@ def _build_runner(ctx_obj: dict[str, Any], *, need_migrations: bool = True) -> A
     from iceberg_ops.runner import MigrationRunner
 
     catalog = _catalog_from_ctx(ctx_obj)
+    if echo and ctx_obj.get("format") != "json":
+        return MigrationRunner(
+            catalog, namespace=ctx_obj["namespace"], migrations_dir=migrations_dir
+        )
+    # JSON output (or a command that renders the result itself): the
+    # runner stays silent and the command prints the result.
     return MigrationRunner(
-        catalog,
-        namespace=ctx_obj["namespace"],
-        migrations_dir=migrations_dir,
+        catalog, namespace=ctx_obj["namespace"], migrations_dir=migrations_dir, echo=None
     )
+
+
+def _emit(ctx_obj: dict[str, Any], result: Any) -> None:
+    """Print *result* as JSON when ``--format json`` is in effect."""
+    if ctx_obj.get("format") == "json":
+        click.echo(json.dumps(result.to_dict(), indent=2))
 
 
 def _describe_runtime_error(exc: Exception) -> str | None:
@@ -655,12 +679,36 @@ _TARGET_HELP = "Version, e.g. 0002 (leading zeros optional)."
     default=_CONFIG_FILENAME,
     help="Config file path (default: iceberg-ops.yaml).",
 )
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(["text", "json"]),
+    default="text",
+    help="Output of the project commands: a text report or one JSON document.",
+)
+@click.option(
+    "-v",
+    "--verbose",
+    count=True,
+    help="Log progress to stderr (-v: info, -vv: debug).",
+)
 @click.pass_context
-def main(ctx, catalog, catalog_name, namespace, db_path, warehouse, migrations_dir, config):
+def main(
+    ctx,
+    catalog,
+    catalog_name,
+    namespace,
+    db_path,
+    warehouse,
+    migrations_dir,
+    config,
+    output_format,
+    verbose,
+):
     """Alembic-style schema migrations for Apache Iceberg.
 
-    Project commands (status, current, migrate, rollback, stamp,
-    history, plan) need a catalog and --namespace, from flags or the
+    Project commands (status, current, check, plan, migrate, rollback,
+    stamp, history) need a catalog and --namespace, from flags or the
     config file. Choose the catalog with --catalog (sqlite keeps a
     local catalog under local_data/) or with --catalog-name for a
     catalog defined in .pyiceberg.yaml or PYICEBERG_CATALOG__<NAME>__*
@@ -668,9 +716,19 @@ def main(ctx, catalog, catalog_name, namespace, db_path, warehouse, migrations_d
     (revision --autogenerate does); migrate-data and run-policies take
     their own catalog options.
 
+    Exit status: 0 success, 1 failure, 2 usage error, 3 check found
+    something, 4 migrate-data --verify mismatch, 5 run-policies failure.
+
     Set ICEBERG_OPS_TRACEBACK=1 to see full tracebacks.
     """
     _ensure_utf8_stdio()
+    if verbose:
+        logging.basicConfig(
+            level=logging.DEBUG if verbose > 1 else logging.INFO,
+            format="%(levelname)s %(name)s: %(message)s",
+            stream=sys.stderr,
+            force=True,
+        )
     # init writes the config file, so it neither needs nor reads one; a
     # broken existing file must not stop 'init --force' from replacing it.
     # migrate-data and run-policies take their own catalog options, so an
@@ -720,6 +778,7 @@ def main(ctx, catalog, catalog_name, namespace, db_path, warehouse, migrations_d
     ctx.obj["warehouse"] = eff_warehouse
     ctx.obj["migrations_dir"] = eff_migrations
     ctx.obj["config_dir"] = config_dir
+    ctx.obj["format"] = output_format
 
 
 @main.command()
@@ -770,7 +829,8 @@ def init(ctx, force):
     help=(
         "Diff an existing Iceberg table against a target schema and emit "
         "matching add_column / rename_column / type_change / delete_column "
-        "ops. Requires --target-table and exactly one of "
+        "ops, plus partition, sort-order and property ops when a layout is "
+        "given. Requires --target-table and exactly one of "
         "--target-schema-yaml / --target-schema-arrow."
     ),
 )
@@ -789,7 +849,22 @@ def init(ctx, force):
     "--target-schema-yaml",
     type=str,
     default=None,
-    help="Path to a YAML SchemaContract describing the desired schema.",
+    help=(
+        "Path to a YAML SchemaContract describing the desired schema. The "
+        "file may also hold partition_by, sort_by and properties keys; they "
+        "are compared too."
+    ),
+)
+@click.option(
+    "--target-layout-yaml",
+    type=str,
+    default=None,
+    help=(
+        "Path to a YAML file with any of the keys partition_by, sort_by and "
+        "properties: the partitioning, sort order and table properties the "
+        "table should have. A key that is absent is not compared. Use it "
+        "with --target-schema-arrow, or to keep the layout in its own file."
+    ),
 )
 @click.option(
     "--target-schema-arrow",
@@ -818,6 +893,7 @@ def revision(
     autogenerate,
     target_table,
     target_schema_yaml,
+    target_layout_yaml,
     target_schema_arrow,
     rename_hint,
 ):
@@ -830,7 +906,9 @@ def revision(
 
     With --autogenerate: loads --target-table from the catalog, diffs
     it against the target schema (YAML SchemaContract or Python
-    pa.Schema), and writes a migration that closes the gap. Requires a
+    pa.Schema) and, when the YAML holds partition_by, sort_by or
+    properties keys, against that layout too, and writes a migration
+    that closes the gap. Requires a
     catalog (--catalog, --catalog-name or the config file) and
     --namespace to load the existing table.
     A bare --target-table stays bare in the file, so the migration
@@ -847,6 +925,7 @@ def revision(
             message=message,
             target_table=target_table,
             target_schema_yaml=target_schema_yaml,
+            target_layout_yaml=target_layout_yaml,
             target_schema_arrow=target_schema_arrow,
             rename_hints=_parse_rename_hints(rename_hint),
         )
@@ -857,13 +936,14 @@ def revision(
         (
             target_table,
             target_schema_yaml,
+            target_layout_yaml,
             target_schema_arrow,
             rename_hint,
         )
     ):
         raise click.UsageError(
-            "--target-table / --target-schema-yaml / --target-schema-arrow / "
-            "--rename-hint are only valid with --autogenerate."
+            "--target-table / --target-schema-yaml / --target-layout-yaml / "
+            "--target-schema-arrow / --rename-hint are only valid with --autogenerate."
         )
 
     from iceberg_ops.scaffolding import create_revision
@@ -979,35 +1059,58 @@ def _resolve_target_schema(
     return schema
 
 
+def _resolve_target_layout(*, layout_path: str | None, schema_yaml_path: str | None):
+    """Read the target layout for ``revision --autogenerate``.
+
+    The layout comes from ``--target-layout-yaml`` or, without it, from
+    the layout keys of the ``--target-schema-yaml`` file. Giving a
+    layout in both places is a usage error, as is any problem reading
+    the file. Returns a ``TableLayout`` (empty when no layout is given).
+    """
+    from iceberg_ops.autogen import TableLayout
+
+    def read(option: str, path: str) -> TableLayout:
+        try:
+            return TableLayout.from_yaml(path)
+        except (OSError, ValueError, ImportError) as exc:
+            raise click.UsageError(f"{option} {path!r}: {exc}") from exc
+
+    in_contract = read("--target-schema-yaml", schema_yaml_path) if schema_yaml_path else None
+    if layout_path is None:
+        return in_contract or TableLayout()
+    if in_contract is not None and not in_contract.is_empty():
+        raise click.UsageError(
+            f"--target-schema-yaml {schema_yaml_path!r} already holds layout keys "
+            "(partition_by / sort_by / properties); drop --target-layout-yaml or move "
+            "the keys to one file."
+        )
+    return read("--target-layout-yaml", layout_path)
+
+
 def _do_revision_autogenerate(
     ctx,
     *,
     message: str,
     target_table: str | None,
     target_schema_yaml: str | None,
+    target_layout_yaml: str | None,
     target_schema_arrow: str | None,
     rename_hints: dict[str, str],
 ) -> None:
     """Body of ``revision --autogenerate``."""
-    from pathlib import Path
-
     from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 
-    from iceberg_ops.autogen import (
-        _blocking_reasons,
-        _ignored_attribute_changes,
-        _uncompared_nested_columns,
-        _unlisted_columns_kept,
-        schema_diff_to_ops,
-        write_autogenerated_revision,
-    )
-    from iceberg_ops.scaffolding import _next_version, _slugify, namespace_subdir
+    from iceberg_ops.autogen import diff_table, write_autogenerated_revision
+    from iceberg_ops.scaffolding import next_revision_path
 
     if not target_table:
         raise click.UsageError("--target-table is required with --autogenerate.")
     target = _resolve_target_schema(
         yaml_path=target_schema_yaml,
         arrow_path=target_schema_arrow,
+    )
+    layout = _resolve_target_layout(
+        layout_path=target_layout_yaml, schema_yaml_path=target_schema_yaml
     )
 
     if not ctx.obj.get("namespace"):
@@ -1031,37 +1134,25 @@ def _do_revision_autogenerate(
         ) from exc
     finally:
         catalog.close()
-    current_schema = existing.schema()
 
     try:
         # The table's layout and format version let autogenerate block a
         # drop of a partition / sort source column and reject types the
         # table cannot hold, instead of failing at migrate time.
-        ops = schema_diff_to_ops(
-            current=current_schema,
-            target=target,
-            rename_hints=rename_hints,
-            format_version=existing.format_version,
-            spec=existing.spec(),
-            sort_order=existing.sort_order(),
-        )
-        kept = _unlisted_columns_kept(current_schema, target, rename_hints)
-        ignored = _ignored_attribute_changes(current_schema, target, rename_hints)
-        uncompared = _uncompared_nested_columns(current_schema, target, rename_hints)
+        found = diff_table(existing, target, rename_hints=rename_hints, layout=layout)
     except (ValueError, TypeError) as exc:
         raise click.UsageError(f"--autogenerate: {exc}") from exc
+    ops = found.ops
 
-    migrations_dir = Path(ctx.obj.get("migrations_dir") or "./migrations")
-    if not migrations_dir.is_dir():
-        raise click.UsageError(
-            f"Migrations directory {str(migrations_dir)!r} does not exist - "
-            "run 'iceberg-ops init' first."
+    try:
+        version, out_path = next_revision_path(
+            message, ctx.obj.get("migrations_dir") or "./migrations", ctx.obj["namespace"]
         )
-    sub_dir = namespace_subdir(migrations_dir, ctx.obj["namespace"]) or migrations_dir
-
-    version = _next_version(sub_dir)
-    slug = _slugify(message) or "migration"
-    out_path = sub_dir / f"{version}_{slug}.py"
+    except FileNotFoundError as exc:
+        raise click.UsageError(
+            f"Migrations directory {str(ctx.obj.get('migrations_dir') or './migrations')!r} "
+            "does not exist - run 'iceberg-ops init' first."
+        ) from exc
 
     try:
         write_autogenerated_revision(
@@ -1083,29 +1174,36 @@ def _do_revision_autogenerate(
         )
     click.echo(f"Diffed against {qualified}.")
     click.echo(f"Generated {out_path} with {len(ops)} operation(s). REVIEW BEFORE RUNNING.")
-    if not ops and not uncompared:
-        click.echo("(No schema differences detected - the migration body is a no-op.)")
-    if uncompared:
+    if found.risk == "destructive":
         click.echo(
-            f"Warning: nested column(s) {', '.join(uncompared)} were not compared "
-            "(pa.Schema target); write any change to them by hand.",
+            "Risk: destructive (it drops data). migrate will refuse it without "
+            "--allow-destructive."
+        )
+    elif found.risk == "irreversible":
+        click.echo("Risk: irreversible (the downgrade cannot restore the previous state).")
+    if not ops and not found.uncompared_columns:
+        compared = "schema" if layout.is_empty() else "schema or layout"
+        click.echo(f"(No {compared} differences detected - the migration body is a no-op.)")
+    if found.uncompared_columns:
+        click.echo(
+            f"Warning: nested column(s) {', '.join(found.uncompared_columns)} were not "
+            "compared (pa.Schema target); write any change to them by hand.",
             err=True,
         )
-    if kept:
+    if found.kept_columns:
         click.echo(
-            f"Kept {len(kept)} column(s) not listed in the non-strict contract: "
-            f"{', '.join(kept)} (set 'strict: true' to drop them)."
+            f"Kept {len(found.kept_columns)} column(s) not listed in the non-strict contract: "
+            f"{', '.join(found.kept_columns)} (set 'strict: true' to drop them)."
         )
-    if ignored:
+    if found.ignored_changes:
         click.echo(
             "Note: autogenerate does not change nullability or docs of existing "
-            f"columns, and adds new columns as optional: {'; '.join(ignored)}."
+            f"columns, and adds new columns as optional: {'; '.join(found.ignored_changes)}."
         )
-    upgrade_reasons, downgrade_reasons = _blocking_reasons(ops)
-    if upgrade_reasons:
-        click.echo(f"upgrade() raises until edited: {'; '.join(upgrade_reasons)}")
-    if downgrade_reasons:
-        click.echo(f"downgrade() raises until edited: {'; '.join(downgrade_reasons)}")
+    if found.upgrade_blockers:
+        click.echo(f"upgrade() raises until edited: {'; '.join(found.upgrade_blockers)}")
+    if found.downgrade_blockers:
+        click.echo(f"downgrade() raises until edited: {'; '.join(found.downgrade_blockers)}")
 
 
 @main.command()
@@ -1115,7 +1213,7 @@ def status(ctx):
     _ensure_utf8_stdio()
     runner = _build_runner(ctx.obj)
     with _runner_errors(usage_value_errors=False):
-        runner.status()
+        _emit(ctx.obj, runner.status())
 
 
 @main.command()
@@ -1125,7 +1223,7 @@ def current(ctx):
     _ensure_utf8_stdio()
     runner = _build_runner(ctx.obj)
     with _runner_errors(usage_value_errors=False):
-        runner.status()
+        _emit(ctx.obj, runner.status())
 
 
 @main.command()
@@ -1136,13 +1234,25 @@ def current(ctx):
     callback=_normalize_target,
     help=f"Apply up to (and including) this version. {_TARGET_HELP}",
 )
+@click.option(
+    "--allow-destructive",
+    is_flag=True,
+    default=False,
+    help="Run pending migrations that declare risk = 'destructive' (a column or table drop).",
+)
 @click.pass_context
-def migrate(ctx, target):
-    """Apply pending migrations."""
+def migrate(ctx, target, allow_destructive):
+    """Apply pending migrations.
+
+    A pending migration that declares risk = "destructive" (generated
+    migrations that drop a column do) stops the run before anything is
+    applied, unless --allow-destructive is given. plan shows the risk
+    each pending migration declares.
+    """
     _ensure_utf8_stdio()
     runner = _build_runner(ctx.obj)
     with _runner_errors():
-        runner.migrate(target=target)
+        _emit(ctx.obj, runner.migrate(target=target, allow_destructive=allow_destructive))
 
 
 @main.command()
@@ -1174,7 +1284,7 @@ def rollback(ctx, steps, target, dry_run):
     runner = _build_runner(ctx.obj)
     # NotImplementedError (a downgrade() that cannot undo) is a RuntimeError.
     with _runner_errors():
-        runner.rollback(steps=steps or 1, target=target, dry_run=dry_run)
+        _emit(ctx.obj, runner.rollback(steps=steps or 1, target=target, dry_run=dry_run))
 
 
 @main.command()
@@ -1206,17 +1316,77 @@ def stamp(ctx, target, dry_run):
     _ensure_utf8_stdio()
     runner = _build_runner(ctx.obj)
     with _runner_errors():
-        runner.stamp(target=target, dry_run=dry_run)
+        _emit(ctx.obj, runner.stamp(target=target, dry_run=dry_run))
 
 
 @main.command()
 @click.pass_context
 def history(ctx):
-    """Print migration history for the namespace."""
+    """Print every recorded attempt for the namespace.
+
+    One line per attempt: a version that failed and was then applied has
+    two lines, a rollback adds a third. Use status for the current state
+    of each version.
+    """
     _ensure_utf8_stdio()
     runner = _build_runner(ctx.obj, need_migrations=False)
     with _runner_errors(usage_value_errors=False):
-        runner.history()
+        _emit(ctx.obj, runner.history())
+
+
+@main.command()
+@click.option(
+    "--release-claims",
+    is_flag=True,
+    default=False,
+    help="Release claims left behind by a run that died before recording a result.",
+)
+@click.option(
+    "--checksums",
+    is_flag=True,
+    default=False,
+    help="Accept edits to applied migration files: record their current checksum.",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="List what would be repaired; change nothing.",
+)
+@click.argument("versions", nargs=-1)
+@click.pass_context
+def repair(ctx, release_claims, checksums, dry_run, versions):
+    """Put the history right after a run that died or a deliberate edit.
+
+    Writes history rows only; no migration is run and no user table is
+    touched. Pass at least one of --release-claims and --checksums, and
+    optionally the VERSIONS to limit the repair to.
+
+    --release-claims: migrate and rollback claim a version in the
+    history before running it. A run that is killed in between leaves
+    the claim, and later runs refuse to start. Releasing it records the
+    attempt as failed, so migrate runs the version again (its upgrade()
+    must be idempotent); a released rollback leaves the version applied.
+    Make sure the other run is really gone first.
+
+    --checksums: check reports an applied migration whose file changed.
+    If the change is intended (a comment, formatting), this records the
+    file's current checksum. The migration is not re-run.
+    """
+    _ensure_utf8_stdio()
+    if not (release_claims or checksums):
+        raise click.UsageError("Pass --release-claims, --checksums or both.")
+    runner = _build_runner(ctx.obj)
+    with _runner_errors():
+        _emit(
+            ctx.obj,
+            runner.repair(
+                release_claims=release_claims,
+                checksums=checksums,
+                versions=versions or None,
+                dry_run=dry_run,
+            ),
+        )
 
 
 @main.command()
@@ -1233,7 +1403,77 @@ def plan(ctx, target):
     _ensure_utf8_stdio()
     runner = _build_runner(ctx.obj)
     with _runner_errors():
-        runner.plan(target=target)
+        _emit(ctx.obj, runner.plan(target=target))
+
+
+@main.command()
+@click.option(
+    "--allow-pending",
+    is_flag=True,
+    default=False,
+    help="Do not fail on migrations that have not been applied yet.",
+)
+@click.pass_context
+def check(ctx, allow_pending):
+    """Fail when the namespace is not in step with the migration files.
+
+    A gate for CI and deploy pipelines. Exits 3 when a migration is
+    pending, a migration's latest attempt failed, a pending migration
+    has a lower version than an applied one (out of order), an applied
+    version has no migration file, an applied migration file was edited
+    after it was applied, or a version is claimed by a run that has not
+    recorded a result. Writes nothing.
+
+    Use --allow-pending where new migrations are expected, for example
+    on a pull request: the other checks still apply.
+    """
+    _ensure_utf8_stdio()
+    runner = _build_runner(ctx.obj, echo=False)
+    with _runner_errors(usage_value_errors=False):
+        result = runner.status()
+
+    problems = {
+        "pending": [] if allow_pending else [m.version for m in result.pending],
+        "failed": [m.version for m in result.failed],
+        "out_of_order": [m.version for m in result.out_of_order],
+        "missing_files": [m.version for m in result.missing_files if m.status == "applied"],
+        "edited": [m.version for m in result.edited],
+        "claimed": [m.version for m in result.claimed],
+    }
+    ok = not any(problems.values())
+
+    if ctx.obj.get("format") == "json":
+        click.echo(
+            json.dumps(
+                {
+                    "namespace": result.namespace,
+                    "ok": ok,
+                    "allow_pending": allow_pending,
+                    "problems": problems,
+                    "applied": [m.version for m in result.applied],
+                },
+                indent=2,
+            )
+        )
+    else:
+        labels = {
+            "pending": "pending migration(s)",
+            "failed": "failed migration(s)",
+            "out_of_order": "pending migration(s) older than an applied one",
+            "missing_files": "applied version(s) without a migration file",
+            "edited": "applied migration(s) edited since (see repair --checksums)",
+            "claimed": "version(s) claimed by an unfinished run (see repair --release-claims)",
+        }
+        click.echo(f"Check  (namespace: {result.namespace})")
+        for key, label in labels.items():
+            versions = problems[key]
+            if versions:
+                click.echo(f"  [x] {len(versions)} {label}: {', '.join(versions)}")
+        if ok:
+            suffix = " (pending migrations allowed)" if allow_pending else ""
+            click.echo(f"  [ok] {len(result.applied)} applied, nothing to do{suffix}.")
+    if not ok:
+        sys.exit(EXIT_CHECK_FAILED)
 
 
 # ===========================================================================
@@ -1675,7 +1915,7 @@ def migrate_data(
             click.echo(f"  [x] {verification.method} MISMATCH")
             for detail in verification.details:
                 click.echo(f"    - {detail}")
-            sys.exit(2)
+            sys.exit(EXIT_VERIFY_MISMATCH)
 
 
 # ===========================================================================
@@ -1915,7 +2155,7 @@ def run_policies(
                 "could not be read; nothing was dispatched.",
                 err=True,
             )
-            sys.exit(2)
+            sys.exit(EXIT_POLICY_FAILED)
         click.echo(f"No applicable policies for {target_namespace}.{target_table}; nothing to do.")
         return
 
@@ -1945,7 +2185,7 @@ def run_policies(
             click.echo(f"  [x] {r.policy_name} ({r.policy_type}): {r.error}", err=True)
 
     if failures:
-        sys.exit(2)
+        sys.exit(EXIT_POLICY_FAILED)
 
 
 if __name__ == "__main__":

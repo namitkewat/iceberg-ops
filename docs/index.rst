@@ -57,10 +57,11 @@ local SQLite catalog or any catalog defined in ``.pyiceberg.yaml`` or
   and it does not write delete files or deletion vectors. Compaction
   does not support tables that already contain them and does not check
   for them, so do not run it on such tables;
-* a lock service: concurrent runs for one namespace are not guarded. A
-  second concurrent run is detected when it records history
-  (``ConcurrentMigrationError``), but its ``upgrade()`` may already have
-  run. Run migrations for a namespace from a single job;
+* a lock service with leases: a run claims each version in the history
+  table before it runs it, so a second concurrent run stops with
+  ``ConcurrentMigrationError`` before its ``upgrade()``. A claim does
+  not expire, though: if a run is killed half-way, release its claim
+  with ``iceberg-ops repair --release-claims`` before the next run;
 * a partition-rewrite engine: ``migrate-data --write-mode
   overwrite_partition`` is refused unless the whole migration fits in
   one commit.
