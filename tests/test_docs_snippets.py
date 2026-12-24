@@ -587,6 +587,26 @@ def _known_options() -> set[str]:
     return known
 
 
+def test_agent_skill_names_the_current_release() -> None:
+    """The skill's ``compatibility`` line names this release's minor line.
+
+    The line reads ``iceberg-ops X.Y.x``; it went stale once (it still
+    said 0.1.x at 0.6.0), so a release that forgets it fails here.
+    """
+    if not SKILL.is_file():
+        pytest.skip("the agent skill is not part of this distribution")
+    import iceberg_ops
+
+    front_matter = SKILL.read_text(encoding="utf-8").split("---", 2)[1]
+    found = re.findall(r"^compatibility:.*\biceberg-ops (\d+\.\d+)\.x\b", front_matter, re.M)
+    assert len(found) == 1, "the skill's compatibility line must name 'iceberg-ops X.Y.x' once"
+    major, minor, *_ = iceberg_ops.__version__.split(".")
+    assert found[0] == f"{major}.{minor}", (
+        f"agent-skills/iceberg-ops-migrations/SKILL.md says iceberg-ops {found[0]}.x, "
+        f"but the package is {iceberg_ops.__version__}; update the skill"
+    )
+
+
 _OPTION_TOKEN = re.compile(r"(?<![\w-])(--[a-z][a-z0-9-]*|-[a-zA-Z])(?![\w-])")
 
 

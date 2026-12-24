@@ -8,7 +8,7 @@ This page describes direction, not commitments. There are no dates; items
 move when they are ready or when users ask for them. To argue for an item,
 or for something missing, open an issue or start a Discussion (Ideas).
 
-## Now (0.6.x): feedback from early users
+## Now (0.7.x): feedback from early users
 
 - Fix what early users and reviewers report, starting with anything that
   can lose data or produce a wrong migration.
@@ -19,18 +19,23 @@ or for something missing, open an issue or start a Discussion (Ideas).
 - Run the experimental Apache Polaris snapshot-expiry executor against a
   live Polaris server.
 
-## Next (0.7): the Polaris executor and the data mover
+## Next (0.8): the Polaris executor and the data mover
 
 - A spec-correct Apache Polaris policy executor, after the live smoke run
   above.
 - Data mover: a reader that bounds memory per source file, and a versioned
   checkpoint format.
 
-## Later (0.8+): demand-driven
+## Later (0.9+): demand-driven
 
+- Orphan-file removal on object storage. It was asked for together with
+  compaction (which 0.7 has) and is held back because a wrong delete
+  cannot be undone: it will default to a dry run, need an explicit
+  delete flag and a minimum file age, and stop without deleting when
+  any metadata cannot be read.
 - Delegate orphan-file removal, snapshot expiry and compaction to
   PyIceberg's own maintenance APIs as they land (PyIceberg 0.13 and later).
-  Until then the maintenance helpers receive bug fixes only.
+  Until then the maintenance helpers change only when a user asks.
 - A DuckDB-backed verify option for the data mover.
 - Staged (branch-based) data migration.
 - MCP or HTTP interfaces, only if users ask for them.

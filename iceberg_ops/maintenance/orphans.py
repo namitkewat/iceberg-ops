@@ -35,7 +35,17 @@ Local filesystem only
 ---------------------
 This implementation supports local locations only: ``file://`` URIs
 and plain paths, including Windows drive-letter paths. Tables on
-``s3://`` / ``gs://`` / ``abfs://`` raise :class:`NotImplementedError`.
+``s3://`` / ``gs://`` / ``abfs://`` raise :class:`NotImplementedError`
+before anything is listed or deleted.
+
+Deleting from object storage is deliberately not offered yet. It needs
+a listing of the bucket that PyIceberg's ``FileIO`` does not provide,
+and a wrong answer cannot be undone. On a store that keeps object
+versions (Backblaze B2 always does; S3 with versioning enabled) a
+delete without a version id only adds a delete marker, so the storage
+is not freed until a lifecycle rule removes the hidden versions. Use
+an engine's ``remove_orphan_files`` (Spark, Trino) or a bucket
+lifecycle rule there.
 """
 
 from __future__ import annotations
@@ -330,8 +340,11 @@ def remove_orphan_files(
     parsed = urlparse(location)
     if not _is_drive_path(location) and parsed.scheme not in ("", "file"):
         raise NotImplementedError(
-            f"Orphan cleanup for '{parsed.scheme}://' is not yet supported. "
-            f"Only local filesystems (file://) are currently implemented."
+            f"Orphan cleanup supports tables on the local filesystem only; "
+            f"'{'.'.join(table.name())}' is at '{parsed.scheme}://'. Nothing was listed or "
+            "deleted. On object storage, remove orphan files with an engine "
+            "(Spark's or Trino's remove_orphan_files) or a bucket lifecycle rule. "
+            "compact_small_files_streaming and expire_snapshots do work on object storage."
         )
 
     table.refresh()

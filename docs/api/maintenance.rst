@@ -3,13 +3,13 @@ Maintenance
 
 .. note::
 
-   **Basic, frozen in scope.** These are basic helpers for self-managed
-   tables on the local filesystem: compaction and orphan cleanup
-   support local (``file://``) table locations only, and delete files
-   and v3 deletion vectors are out of scope. The helpers receive bug
-   fixes only, and, like the rest of the Alpha API, may change in any
-   release before 1.0. See :doc:`/maintenance` for the known
-   limitations.
+   **Basic.** These are basic helpers for self-managed tables.
+   Compaction works on local (``file://``) table locations and,
+   through the table's file IO, on object storage (tested against the
+   S3 API); orphan cleanup supports local locations only. Delete files
+   and v3 deletion vectors are out of scope. Like the rest of the
+   Alpha API, the helpers may change in any release before 1.0. See
+   :doc:`/maintenance` for the known limitations.
 
 Storage maintenance operations for Iceberg tables. Only needed when
 your catalog does not provide managed maintenance. The package

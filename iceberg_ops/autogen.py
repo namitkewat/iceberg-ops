@@ -2013,6 +2013,20 @@ class _Blocked:
     lines: tuple[str, ...] = ()
 
 
+class _ColumnStep(list[str]):
+    """Runnable source of one column step that can share a commit.
+
+    A one-line ``ctx.<helper>(target_table, <column>, ...)`` call whose
+    helper :meth:`MigrationContext.alter_columns` also offers. Adjacent
+    column steps on different columns are rendered as one
+    ``with ctx.alter_columns(target_table)`` block.
+    """
+
+    def __init__(self, line: str, column: str) -> None:
+        super().__init__([line])
+        self.column = column
+
+
 # A rendered side of one op: runnable source lines, or a block.
 _Side = list[str] | _Blocked
 
@@ -2027,7 +2041,7 @@ def _render_add_column(op: MigrationOp) -> tuple[_Side, _Side]:
     doc = op.args.get("doc")
     doc_src = f", doc={doc!r}" if doc is not None else ""
     type_src = type_to_source(ice_type)
-    downgrade: _Side = [f"ctx.delete_column_if_exists(target_table, {name!r})"]
+    downgrade: _Side = _ColumnStep(f"ctx.delete_column_if_exists(target_table, {name!r})", name)
     if type_src is None:
         return (
             _Blocked(
@@ -2037,7 +2051,10 @@ def _render_add_column(op: MigrationOp) -> tuple[_Side, _Side]:
             ),
             downgrade,
         )
-    return [f"ctx.enforce_column(target_table, {name!r}, {type_src}{doc_src})"], downgrade
+    return (
+        _ColumnStep(f"ctx.enforce_column(target_table, {name!r}, {type_src}{doc_src})", name),
+        downgrade,
+    )
 
 
 def _render_rename_column(op: MigrationOp) -> tuple[_Side, _Side]:
@@ -2065,7 +2082,7 @@ def _render_delete_column(op: MigrationOp) -> tuple[_Side, _Side]:
             ),
             downgrade,
         )
-    return [line], downgrade
+    return _ColumnStep(line, name), downgrade
 
 
 def _render_type_change(op: MigrationOp) -> tuple[_Side, _Side]:
@@ -2096,7 +2113,7 @@ def _render_type_change(op: MigrationOp) -> tuple[_Side, _Side]:
             ),
             downgrade,
         )
-    return [line], downgrade
+    return _ColumnStep(line, name), downgrade
 
 
 def _render_add_partition_field(op: MigrationOp) -> tuple[_Side, _Side]:
@@ -2179,7 +2196,7 @@ def _render_remove_property(op: MigrationOp) -> tuple[_Side, _Side]:
 def _render_make_optional(op: MigrationOp) -> tuple[_Side, _Side]:
     name = op.args["name"]
     return (
-        [f"ctx.make_column_optional(target_table, {name!r})"],
+        _ColumnStep(f"ctx.make_column_optional(target_table, {name!r})", name),
         _Blocked(
             f"make_optional {name!r} cannot be reversed: a column can only become "
             "required again if no row holds a null, which Iceberg does not check"
@@ -2192,8 +2209,8 @@ def _render_set_doc(op: MigrationOp) -> tuple[_Side, _Side]:
     # A column that had no doc gets an empty one back, which clears it.
     old_doc = op.args.get("old_doc") or ""
     return (
-        [f"ctx.set_column_doc(target_table, {name!r}, {op.args['doc']!r})"],
-        [f"ctx.set_column_doc(target_table, {name!r}, {old_doc!r})"],
+        _ColumnStep(f"ctx.set_column_doc(target_table, {name!r}, {op.args['doc']!r})", name),
+        _ColumnStep(f"ctx.set_column_doc(target_table, {name!r}, {old_doc!r})", name),
     )
 
 
@@ -2242,20 +2259,52 @@ def _comment(text: str) -> str:
     return "# " + "".join(ch if ch.isprintable() else " " for ch in text)
 
 
+def _columns_overlap(a: str, b: str) -> bool:
+    """Whether two column paths are the same column or one holds the other."""
+    return a == b or a.startswith(b + ".") or b.startswith(a + ".")
+
+
+def _grouped_lines(run: list[_ColumnStep]) -> list[str]:
+    """Render a run of column steps: one step as it is, several as one block."""
+    if len(run) == 1:
+        return list(run[0])
+    lines = ["with ctx.alter_columns(target_table) as cols:"]
+    for step in run:
+        call = step[0].replace("ctx.", "cols.", 1).replace("(target_table, ", "(", 1)
+        lines.append(f"    {call}")
+    return lines
+
+
 def _assemble(method: str, fragments: list[_Side], target_repr: str) -> list[str]:
     """Build one method body from rendered fragments.
 
-    Without blocks the fragments are emitted in order. With any block
-    the body raises :class:`NotImplementedError` straight after
-    ``target_table`` is set - no ctx call precedes it - and every
-    fragment follows as comments, in order.
+    Without blocks the fragments are emitted in order, and adjacent
+    column steps on different columns are grouped into one
+    ``with ctx.alter_columns(target_table)`` block, which commits once.
+    A step on a column the group already changes (or on a field inside
+    it) starts a new group. With any block the body raises
+    :class:`NotImplementedError` straight after ``target_table`` is set
+    - no ctx call precedes it - and every fragment follows as comments,
+    in order and ungrouped.
     """
     lines = [f"target_table = {target_repr}", ""]
     reasons = [frag.reason for frag in fragments if isinstance(frag, _Blocked)]
     if not reasons:
+        run: list[_ColumnStep] = []
         for frag in fragments:
             assert not isinstance(frag, _Blocked)
+            if isinstance(frag, _ColumnStep):
+                if any(_columns_overlap(frag.column, step.column) for step in run):
+                    lines.extend(_grouped_lines(run))
+                    run = []
+                run.append(frag)
+                continue
+            if run:
+                lines.extend(_grouped_lines(run))
+                run = []
             lines.extend(frag)
+        if run:
+            lines.extend(_grouped_lines(run))
         return lines
 
     message = (
@@ -2355,8 +2404,10 @@ Migration $version - $doc_description.
    **Review every line before running** - autogenerate is a starting
    point, not a finished implementation. In particular:
 
-   * Each step commits on its own, so a step that fails leaves the
-     earlier steps applied.
+   * Adjacent column steps are grouped in a
+     ``with ctx.alter_columns(...)`` block, which commits once: all of
+     its steps apply or none does. Every other step commits on its
+     own, so a step that fails leaves the earlier steps applied.
    * Steps known not to run (incompatible or nested type changes,
      dropping a column the partition spec, sort order or identifier
      fields reference) and steps that cannot be reversed (column drops,
@@ -2625,8 +2676,51 @@ def render_baseline_file(
     """
     if not re.fullmatch(r"\d{4}", version):
         raise ValueError(f"version must be four digits, e.g. '0007' (got {version!r}).")
-    schema = table.schema()
+    properties = {str(key): str(value) for key, value in table.properties.items()}
+    if table.format_version != 2:
+        properties["format-version"] = str(int(table.format_version))
+    lines, imports = _create_call_lines(
+        target_table=target_table,
+        schema=table.schema(),
+        partition_fields=[
+            f for f in table.spec().fields if not isinstance(f.transform, VoidTransform)
+        ],
+        sort_fields=list(table.sort_order().fields),
+        properties=properties,
+        what="baseline",
+    )
+    return Template(_BASELINE_TEMPLATE).substitute(
+        version=version,
+        doc_description=_docstring_text(description),
+        source_table=_docstring_text(".".join(table.name())),
+        version_literal=repr(version),
+        description_literal=repr(description),
+        imports="\n".join(imports),
+        upgrade_body=_indent_block(lines),
+    )
 
+
+def _create_call_lines(
+    *,
+    target_table: str,
+    schema: IcebergSchema,
+    partition_fields: list[Any],
+    sort_fields: list[Any],
+    properties: dict[str, str],
+    what: str,
+) -> tuple[list[str], list[str]]:
+    """Render one ``ctx.create_table_if_not_exists(...)`` call.
+
+    Returns ``(lines, imports)``: the unindented body lines, starting
+    with the ``target_table`` assignment, and the import lines the call
+    needs besides ``ice_types``. *what* names the file in error
+    messages (``"baseline"`` or ``"migration"``).
+
+    Raises
+    ------
+    ValueError
+        If a column type or a transform cannot be written as source.
+    """
     lines = [f"target_table = {target_table!r}", "", "ctx.create_table_if_not_exists("]
     lines += ["    target_table,", "    Schema("]
     for column in schema.fields:
@@ -2634,7 +2728,7 @@ def render_baseline_file(
         if source is None:
             raise ValueError(
                 f"column {column.name!r}: type {column.field_type} cannot be written as "
-                "source; write this baseline by hand."
+                f"source; write this {what} by hand."
             )
         lines.append(f"        {source},")
     if schema.identifier_field_ids:
@@ -2649,13 +2743,10 @@ def render_baseline_file(
         if not _plain_call(repr(transform)) or type(transform).__name__ == "UnknownTransform":
             raise ValueError(
                 f"{where}: transform {transform} cannot be written as source; "
-                "write this baseline by hand."
+                f"write this {what} by hand."
             )
         return _transform_to_source(transform)
 
-    partition_fields = [
-        f for f in table.spec().fields if not isinstance(f.transform, VoidTransform)
-    ]
     if partition_fields:
         uses_transforms = True
         imports.append("from pyiceberg.partitioning import PartitionField, PartitionSpec")
@@ -2668,7 +2759,6 @@ def render_baseline_file(
             )
         lines.append("    ),")
 
-    sort_fields = list(table.sort_order().fields)
     if sort_fields:
         uses_transforms = True
         imports.append(
@@ -2685,9 +2775,6 @@ def render_baseline_file(
             )
         lines.append("    ),")
 
-    properties = {str(key): str(value) for key, value in table.properties.items()}
-    if table.format_version != 2:
-        properties["format-version"] = str(int(table.format_version))
     if properties:
         lines.append("    properties={")
         lines += [f"        {key!r}: {properties[key]!r}," for key in sorted(properties)]
@@ -2696,15 +2783,7 @@ def render_baseline_file(
 
     if uses_transforms:
         imports.insert(0, "from pyiceberg import transforms")
-    return Template(_BASELINE_TEMPLATE).substitute(
-        version=version,
-        doc_description=_docstring_text(description),
-        source_table=_docstring_text(".".join(table.name())),
-        version_literal=repr(version),
-        description_literal=repr(description),
-        imports="\n".join(imports),
-        upgrade_body=_indent_block(lines),
-    )
+    return lines, imports
 
 
 def _write_new_file(path: Path, body: str, overwrite: bool) -> str:
@@ -2769,6 +2848,284 @@ def write_baseline_revision(
     """
     body = render_baseline_file(
         version=version, description=description, table=table, target_table=target_table
+    )
+    return _write_new_file(Path(out_path), body, overwrite)
+
+
+# ===========================================================================
+# Create: a migration that creates a table that does not exist yet
+# ===========================================================================
+
+
+_CREATE_TEMPLATE = '''\
+"""
+Migration $version - $doc_description.
+
+.. warning::
+
+   This migration was autogenerated by iceberg-ops from a target schema
+   for a table that did not exist. **Review every line before
+   running.** In particular:
+
+   * upgrade() creates the table with its whole schema, partitioning,
+     sort order and properties in one commit. Where the table already
+     exists it does nothing and does not compare the table with the
+     schema below.
+   * The catalog assigns the field ids when it creates the table; the
+     ids below only tie the partition spec and the sort order to their
+     columns.
+   * downgrade() drops the table. The catalog decides whether its data
+     files are removed with it.
+"""
+
+from __future__ import annotations
+
+from pyiceberg import types as ice_types
+$imports
+from iceberg_ops.migration import BaseMigration, MigrationContext
+
+
+class Migration(BaseMigration):
+    version = $version_literal
+    description = $description_literal
+    risk = 'safe'
+
+    def upgrade(self, ctx: MigrationContext) -> None:
+$upgrade_body
+
+    def downgrade(self, ctx: MigrationContext) -> None:
+        ctx.drop_table_if_exists($target_literal)
+'''
+
+
+def _new_table_schema(target: pa.Schema | IcebergSchema | SchemaContract) -> IcebergSchema:
+    """Build the schema of a table that does not exist yet from *target*.
+
+    Field ids are assigned fresh, in column order. ``required`` is
+    taken from the target: a new table has no rows that could break it.
+    """
+    from pyiceberg.schema import assign_fresh_schema_ids
+
+    if isinstance(target, IcebergSchema):
+        return assign_fresh_schema_ids(target)
+    columns: list[tuple[str, ice_types.IcebergType, str | None, bool]]
+    if isinstance(target, pa.Schema):
+        columns = [
+            (f.name, _arrow_to_iceberg(f.type), _arrow_doc(f), not f.nullable) for f in target
+        ]
+    elif isinstance(target, SchemaContract):
+        columns = [(col.name, col.type, col.doc, col.required) for col in target.columns]
+    else:
+        raise TypeError(
+            f"Unsupported target type {type(target).__name__}: "
+            "expected pa.Schema, IcebergSchema, or SchemaContract."
+        )
+    if not columns:
+        raise ValueError("the target schema has no columns.")
+    names = [name for name, *_ in columns]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"the target schema names a column more than once: {duplicates}.")
+    return assign_fresh_schema_ids(
+        IcebergSchema(
+            *[
+                ice_types.NestedField(
+                    field_id=index, name=name, field_type=field_type, required=required, doc=doc
+                )
+                for index, (name, field_type, doc, required) in enumerate(columns, start=1)
+            ]
+        )
+    )
+
+
+def render_create_table_file(
+    *,
+    version: str,
+    description: str,
+    target: pa.Schema | IcebergSchema | SchemaContract,
+    target_table: str,
+    layout: TableLayout | None = None,
+) -> str:
+    """
+    Render a migration that creates a table that does not exist yet.
+
+    The generated ``upgrade()`` is one
+    ``ctx.create_table_if_not_exists(...)`` call carrying the whole
+    target schema and, from *layout*, the partition spec, the sort
+    order and the properties: one commit, however many columns the
+    table has. The generated ``downgrade()`` drops the table.
+
+    Parameters
+    ----------
+    version : str
+        Four-digit version, e.g. ``"0001"``.
+    description : str
+        Free-text description of the migration.
+    target : pa.Schema, pyiceberg.schema.Schema or SchemaContract
+        The schema the table should have. Unlike a diff against an
+        existing table, a column the target marks required is created
+        required.
+    target_table : str
+        Table identifier written into the file; prefer a bare name so
+        the migration follows the namespace it runs against.
+    layout : TableLayout, optional
+        Partitioning, sort order and properties of the new table. A
+        property whose value is ``None`` is left out. The table is
+        created at format version 2 unless the properties hold a
+        ``format-version``.
+
+    Returns
+    -------
+    str
+        Full Python source ready to write to disk.
+
+    Raises
+    ------
+    ValueError
+        If ``version`` is not four digits, the target has no columns or
+        names one twice, a column type needs a newer format version or
+        cannot be written as source, or the layout names a column the
+        target does not have or a transform its column's type does not
+        accept.
+    TypeError
+        If *target* is not a supported schema object.
+    """
+    from pyiceberg.partitioning import PartitionField
+    from pyiceberg.table.sorting import SortField
+    from pyiceberg.transforms import parse_transform
+
+    if not re.fullmatch(r"\d{4}", version):
+        raise ValueError(f"version must be four digits, e.g. '0007' (got {version!r}).")
+    schema = _new_table_schema(target)
+    layout = layout or TableLayout()
+
+    properties = {
+        str(key): str(value)
+        for key, value in (layout.properties or {}).items()
+        if value is not None
+    }
+    declared = properties.get("format-version", "2")
+    if not declared.isdigit():
+        raise ValueError(f"property 'format-version' must be a number, got {declared!r}.")
+    format_version = int(declared)
+    for new_field in schema.fields:
+        needed = required_format_version(new_field.field_type)
+        if needed > format_version:
+            raise ValueError(
+                f"column {new_field.name!r}: {new_field.field_type} needs table format version "
+                f"{needed}; the table would be created at version {format_version} (set the "
+                "'format-version' property in the layout)."
+            )
+
+    def source_field(column: str, where: str) -> ice_types.NestedField:
+        try:
+            return schema.find_field(column)
+        except ValueError:
+            raise ValueError(
+                f"{where} names column {column!r}, which the target schema does not have."
+            ) from None
+
+    partition_fields = []
+    for index, (column, text, name) in enumerate(layout.partition_by or ()):
+        source = source_field(column, f"partition field {name!r}")
+        transform = parse_transform(text)
+        if not transform.can_transform(source.field_type):
+            raise ValueError(
+                f"partition field {name!r}: transform {transform} cannot be applied "
+                f"to column {column!r} of type {source.field_type}."
+            )
+        partition_fields.append(
+            PartitionField(
+                source_id=source.field_id, field_id=1000 + index, transform=transform, name=name
+            )
+        )
+
+    sort_fields = []
+    for column, direction in layout.sort_by or ():
+        source = source_field(column, "sort_by")
+        ascending = direction == "asc"
+        sort_fields.append(
+            SortField(
+                source_id=source.field_id,
+                transform=IdentityTransform(),
+                direction=SortDirection.ASC if ascending else SortDirection.DESC,
+                null_order=NullOrder.NULLS_FIRST if ascending else NullOrder.NULLS_LAST,
+            )
+        )
+
+    lines, imports = _create_call_lines(
+        target_table=target_table,
+        schema=schema,
+        partition_fields=partition_fields,
+        sort_fields=sort_fields,
+        properties=properties,
+        what="migration",
+    )
+    return Template(_CREATE_TEMPLATE).substitute(
+        version=version,
+        doc_description=_docstring_text(description),
+        version_literal=repr(version),
+        description_literal=repr(description),
+        target_literal=repr(target_table),
+        imports="\n".join(imports),
+        upgrade_body=_indent_block(lines),
+    )
+
+
+def write_create_table_revision(
+    *,
+    version: str,
+    description: str,
+    target: pa.Schema | IcebergSchema | SchemaContract,
+    target_table: str,
+    out_path: str | Path,
+    layout: TableLayout | None = None,
+    overwrite: bool = False,
+) -> str:
+    """
+    Render a migration that creates *target_table* and write it to *out_path*.
+
+    The file is written as UTF-8 with LF line endings on every platform.
+    See :func:`render_create_table_file` for what the migration contains.
+
+    Parameters
+    ----------
+    version : str
+        Four-digit version, e.g. ``"0001"``.
+    description : str
+        Free-text description of the migration.
+    target : pa.Schema, pyiceberg.schema.Schema or SchemaContract
+        The schema the table should have.
+    target_table : str
+        Table identifier written into the file; prefer a bare name.
+    out_path : str or pathlib.Path
+        Destination file.
+    layout : TableLayout, optional
+        Partitioning, sort order and properties of the new table.
+    overwrite : bool, optional
+        Replace an existing file at *out_path*. Default ``False``.
+
+    Returns
+    -------
+    str
+        The absolute path of the written file.
+
+    Raises
+    ------
+    FileExistsError
+        If *out_path* exists and ``overwrite`` is false.
+    ValueError
+        If the table cannot be written as source (see
+        :func:`render_create_table_file`).
+    TypeError
+        If *target* is not a supported schema object.
+    """
+    body = render_create_table_file(
+        version=version,
+        description=description,
+        target=target,
+        target_table=target_table,
+        layout=layout,
     )
     return _write_new_file(Path(out_path), body, overwrite)
 
@@ -2897,6 +3254,7 @@ __all__ = [
     "ops_risk",
     "properties_diff_to_ops",
     "render_baseline_file",
+    "render_create_table_file",
     "render_migration_body",
     "render_migration_file",
     "schema_diff_to_ops",
@@ -2905,4 +3263,5 @@ __all__ = [
     "type_to_source",
     "write_autogenerated_revision",
     "write_baseline_revision",
+    "write_create_table_revision",
 ]

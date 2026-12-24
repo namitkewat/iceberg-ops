@@ -2,9 +2,10 @@ Storage Maintenance
 ===================
 
 The maintenance package wraps PyIceberg's lower-level primitives in
-four operations. They are basic helpers for self-managed tables on the
-local filesystem; delete files and v3 deletion vectors are out of
-scope. Catalog services that run table maintenance themselves (for
+four operations. They are basic helpers for self-managed tables;
+compaction also runs on object storage, orphan removal on the local
+filesystem only (see the `Filesystem support matrix`_). Delete files
+and v3 deletion vectors are out of scope. Catalog services that run table maintenance themselves (for
 example AWS S3 Tables) do not need them. These APIs may change before
 1.0.
 
@@ -259,8 +260,8 @@ Filesystem support matrix
      - not tested (metadata only)
    * - ``compact_small_files_streaming``
      - yes
-     - no
-     - no
+     - yes (tested against an S3 API)
+     - through the table's file IO; not tested
    * - ``remove_orphan_files``
      - yes
      - no
@@ -270,10 +271,49 @@ The metadata-only helpers (``table_health_report`` and
 ``expire_snapshots``) only go through PyIceberg's metadata APIs, never
 listing or deleting objects themselves, so they are expected to work
 wherever PyIceberg can read the table; the test suite runs them on
-local tables only. The two helpers that *do* touch storage raise
-``NotImplementedError`` with the scheme named in the message when the
-table location is not local. Plain paths, including Windows
-drive-letter paths such as a ``.pyiceberg.yaml`` warehouse of
-``C:\warehouse``, count as local.
+local tables only. Plain paths, including Windows drive-letter paths
+such as a ``.pyiceberg.yaml`` warehouse of ``C:\warehouse``, count as
+local.
+
+Compaction on object storage
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When the table location is not local, ``compact_small_files_streaming``
+uploads the compacted files through ``table.io`` (the file IO PyIceberg
+built for the table, with the catalog's ``s3.*`` properties) instead of
+writing to disk. The swap is still one catalog commit.
+
+* **No conditional writes needed.** The catalog makes the commit
+  atomic, and compacted files get unique names, so an upload never
+  replaces an existing object. Stores without ``If-None-Match``
+  support work.
+* **Throttling.** Files are uploaded one at a time. A failed upload or
+  delete is tried again ``io_retries`` times (default 5), waiting
+  ``io_retry_delay`` seconds (default 1) and doubling up to a minute;
+  this covers answers such as ``503 SlowDown``. PyIceberg reads the
+  source files with its own thread pool: set ``PYICEBERG_MAX_WORKERS``
+  to a small number (for example ``2``) on a store that throttles
+  parallel requests, and ``s3.retry-strategy-impl`` in the catalog
+  properties to tune the retries of the reads.
+* **Nothing is deleted.** The old data files stay in the bucket until
+  their snapshots are expired and an engine or a lifecycle rule
+  removes the files. If an upload still fails after the retries, the
+  files already uploaded are removed and the table is unchanged.
+* **Tested against the S3 API only** (a ``moto`` server in the test
+  suite). Other schemes go through the same ``FileIO`` calls but have
+  not been run.
+
+Orphan files on object storage
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``remove_orphan_files`` raises ``NotImplementedError`` for a table that
+is not local, before it lists or deletes anything. Deleting from a
+bucket is not offered yet: it needs a listing PyIceberg's ``FileIO``
+does not provide, and a wrong delete cannot be undone. On a store that
+keeps object versions (Backblaze B2 always does; S3 when versioning is
+on) a delete without a version id only adds a delete marker, so the
+space is not freed until a lifecycle rule removes the hidden versions.
+Use an engine's ``remove_orphan_files`` (Spark, Trino) or a bucket
+lifecycle rule there.
 
 See :doc:`api/maintenance` for the full reference.

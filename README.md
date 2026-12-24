@@ -225,7 +225,9 @@ namespace.
 - Columns: `add_column`, `enforce_column` (idempotent, with opt-in
   `legacy_archival` for type changes Iceberg cannot promote),
   `enforce_rename`, `delete_column`, `delete_column_if_exists`,
-  `make_column_optional`, `set_identifier_fields`, `move_column`
+  `make_column_optional`, `set_identifier_fields`, `move_column`;
+  `with ctx.alter_columns(table) as cols:` applies several column
+  changes in one commit
 - Layout: `update_partition_spec`, `replace_sort_order`,
   `set_clustering_keys`
 - Properties: `set_table_properties`, `unset_table_properties`,
@@ -255,10 +257,11 @@ one commit. `--batch-rows` bounds the rows per commit, not peak memory.
 **Maintenance helpers (basic).** `table_health_report`,
 `expire_snapshots`, `compact_small_files_streaming` and
 `remove_orphan_files` for self-managed tables, from the Python API.
-Compaction (identity partitions only) and orphan removal support the
-local filesystem only. `remove_orphan_files` defaults to a dry run and
-refuses tables with `gc.enabled=false`. The scope is frozen: these
-helpers get bug fixes only.
+Compaction (identity partitions only) works on the local filesystem
+and, through the table's FileIO, on object storage (tested against the
+S3 API). Orphan removal supports the local filesystem only; it
+defaults to a dry run and refuses tables with `gc.enabled=false`. The
+helpers stay basic.
 
 **Apache Polaris policy executor (experimental).** `iceberg_ops.polaris`
 and `iceberg-ops run-policies` dispatch Polaris policies to the
@@ -317,7 +320,8 @@ and keeps the code that undoes them next to the code that applied them.
 | Catalogs, CLI | `--catalog sqlite`; any catalog PyIceberg can load, through `--catalog-name` or `--catalog glue/rest/hive/s3tables` |
 | Catalogs, Python | any PyIceberg `Catalog`; `CatalogFactory` builds sqlite, memory, glue, rest, hive and s3tables |
 | Integration-tested | SQLite and in-memory catalogs |
-| Local filesystem only | `compact_small_files_streaming`, `remove_orphan_files` |
+| Local filesystem or object storage (S3 API tested) | `compact_small_files_streaming` |
+| Local filesystem only | `remove_orphan_files` |
 
 The full matrix, the delete-file and v3 boundary, and the upstream
 PyIceberg issues that affect iceberg-ops are on the
@@ -326,7 +330,7 @@ PyIceberg issues that affect iceberg-ops are on the
 ## Stability
 
 iceberg-ops is Alpha software (Development Status 3). Until 1.0, any
-minor release (0.7, 0.8, ...) may change the Python API, CLI options and
+minor release (0.8, 0.9, ...) may change the Python API, CLI options and
 the history-table or checkpoint layouts; breaking changes are listed in
 the changelog.
 

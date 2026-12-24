@@ -1,7 +1,7 @@
 Compatibility and limits
 ========================
 
-This page collects what iceberg-ops 0.6 supports, what it has been
+This page collects what iceberg-ops 0.7 supports, what it has been
 tested with, and where its boundaries are. The guides link here instead
 of repeating the details.
 
@@ -156,8 +156,9 @@ Filesystems
 
 Schema migrations are metadata operations and go through PyIceberg's
 file IO, so they work wherever PyIceberg can read and write the table's
-metadata. Two maintenance helpers walk or rewrite files themselves and
-support the local filesystem only:
+metadata. Two maintenance helpers walk or rewrite files themselves.
+Compaction writes through the table's file IO too; orphan removal
+supports the local filesystem only:
 
 .. list-table::
    :header-rows: 1
@@ -174,10 +175,12 @@ support the local filesystem only:
      - not tested (metadata only; data files stay on storage)
    * - ``compact_small_files_streaming``
      - yes
-     - no (``NotImplementedError``)
+     - yes through the table's file IO; tested against the S3 API
+       only
    * - ``remove_orphan_files``
      - yes
-     - no (``NotImplementedError``)
+     - no (``NotImplementedError``, before anything is listed or
+       deleted)
 
 See :doc:`maintenance` for each helper's behaviour.
 
@@ -255,9 +258,9 @@ the changelog lists breaking changes.
        destinations, resume refuses changed settings, the destination
        table must exist, and memory is not bounded by ``batch_rows``.
    * - ``iceberg_ops.maintenance``
-     - Basic, frozen
-     - Helpers for self-managed tables on the local filesystem; bug
-       fixes only. See :doc:`maintenance`.
+     - Basic
+     - Helpers for self-managed tables. Compaction also runs on object
+       storage; orphan removal is local only. See :doc:`maintenance`.
    * - ``iceberg_ops.polaris``, ``run-policies``
      - Experimental
      - Executes ``system.snapshot-expiry`` only. Its requests do not yet

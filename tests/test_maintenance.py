@@ -937,13 +937,6 @@ class TestCompactSmallFilesStreamingPartitioned:
         with pytest.raises(ValueError, match="positive"):
             compact_small_files_streaming(tbl, target_size_mb=-1, min_file_count=1)
 
-    def test_streaming_compact_non_local_scheme_raises(self, memory_catalog, monkeypatch):
-        """``s3://`` (or other non-local) locations raise NotImplementedError."""
-        tbl = _make_table_with_data(memory_catalog, "ns.s3_stub", row_count=5)
-        monkeypatch.setattr(tbl, "location", lambda: "s3://bucket/path", raising=False)
-        with pytest.raises(NotImplementedError, match="s3"):
-            compact_small_files_streaming(tbl)
-
     @pytest.mark.parametrize(
         "region",
         ["../../x", "../../../../escaped", "a/b", "a#b", "C#", "50%", "a b", "x/C:\\evil", "q?"],

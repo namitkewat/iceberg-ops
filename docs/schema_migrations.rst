@@ -140,6 +140,17 @@ declared from an Arrow type can also be written with it:
 * ``ctx.delete_column_if_exists(identifier, column_name)`` -- the
   idempotent form: a column that is already gone is skipped, so a
   re-run ``upgrade()`` does not fail on it.
+* ``with ctx.alter_columns(identifier) as cols:`` -- change several
+  columns in **one commit**. Inside the block call
+  ``cols.enforce_column(name, type, doc=None)``,
+  ``cols.delete_column_if_exists(name)``,
+  ``cols.make_column_optional(name)`` and
+  ``cols.set_column_doc(name, doc)``; they are staged and written
+  together when the block ends, so the set applies as a whole or not
+  at all, and a table on object storage gets one metadata write
+  instead of one per column. Each call is idempotent, a block may
+  change each column once, and there is no rename in a block (a rename
+  cannot share a commit with an add of the old name).
 * ``ctx.make_column_optional(identifier, column_name)`` -- let a
   required column accept nulls. Idempotent. There is no safe way back
   (Iceberg does not check for nulls when a column becomes required), so

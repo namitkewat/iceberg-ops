@@ -1024,8 +1024,11 @@ class TestBlockedSteps:
         assert _ctx_calls(_method_body(source, "downgrade")) == []
         assert "# ctx.delete_column_if_exists(target_table, 'email')" in source
         assert "# (irreversible) delete_column 'note' cannot be reversed" in source
-        # The upgrade is untouched: both steps run.
-        assert len(_ctx_calls(_method_body(source, "upgrade"))) == 2
+        # The upgrade is untouched: both steps run, sharing one commit.
+        assert len(_ctx_calls(_method_body(source, "upgrade"))) == 1
+        assert "with ctx.alter_columns(target_table) as cols:" in source
+        assert "cols.delete_column_if_exists('note')" in source
+        assert "cols.enforce_column('email', ice_types.StringType())" in source
         _, downgrade_reasons = _blocking_reasons(ops)
         assert len(downgrade_reasons) == 1
 

@@ -72,7 +72,8 @@ Also included, secondary to the migration workflow:
   migrate-data`` streams rows between Iceberg tables, in one catalog or
   across catalogs. See :doc:`data_migration`.
 * **Maintenance helpers (basic):** snapshot expiry, a health report, and
-  compaction and orphan removal for tables on the local filesystem. See
+  compaction (local filesystem or object storage) and orphan removal
+  (local filesystem). See
   :doc:`maintenance`.
 * **Apache Polaris policy executor (experimental):** runs
   ``system.snapshot-expiry`` policies; it does not yet work against a

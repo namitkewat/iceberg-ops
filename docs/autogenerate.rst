@@ -137,6 +137,14 @@ What each op renders to:
      - ``ctx.unset_table_properties(...)``
      - restores the old value; raises when it was not recorded
 
+Adjacent column steps (``add_column``, ``type_change``,
+``delete_column``, ``make_optional``, ``set_doc``) are written as one
+``with ctx.alter_columns(target_table) as cols:`` block, which commits
+once: adding 40 columns is one commit, not 40. A step on a column the
+block already changes (or on a field inside it) starts a new block, and
+a rename or a layout step ends the block. A single column step is
+written as the plain ``ctx`` call.
+
 The generated file also declares ``risk``, the highest class among its
 steps: ``"destructive"`` when it drops a column, ``"irreversible"`` when
 a downgrade above raises or cannot restore the old state, ``"safe"``
@@ -204,6 +212,8 @@ Flags:
 * ``--target-layout-yaml PATH`` -- the partitioning, sort order and
   properties the table should have, when they are not in the
   ``--target-schema-yaml`` file (see below).
+* ``--create-table`` -- for a ``--target-table`` that does not exist
+  yet (see `Creating a table`_).
 * ``--rename-hint old:new`` -- repeatable; tells the differ to emit a
   rename rather than drop + add. Hints are validated: an unknown
   column, an old name that is still in the target, a new name that
@@ -217,6 +227,28 @@ file, the command lists the steps that make ``upgrade()`` or
 ``downgrade()`` raise, the table columns a non-strict contract kept,
 and the columns the target marks required that stay optional. An
 invalid contract or a bad hint exits 2 without writing a file.
+
+Creating a table
+----------------
+
+Autogenerate diffs an existing table, so a ``--target-table`` that
+does not exist is a usage error. Add ``--create-table`` to write a
+migration that creates it instead:
+
+.. code-block:: bash
+
+   iceberg-ops revision --autogenerate --create-table -m "create orders" \
+     --target-table orders --target-schema-yaml contracts/orders.yaml
+
+The generated ``upgrade()`` is one ``ctx.create_table_if_not_exists``
+call with the whole target schema and, when the YAML (or
+``--target-layout-yaml``) holds ``partition_by``, ``sort_by`` or
+``properties``, the partition spec, sort order and properties: one
+commit, however wide the table is. The ``downgrade()`` drops the
+table. Unlike a diff, a column the target marks required is created
+required. The flag is explicit so that a mistyped table name stays an
+error; with ``--create-table`` a table that already exists is the
+error. ``--rename-hint`` cannot be combined with it.
 
 Adopting an existing table
 --------------------------
@@ -468,8 +500,9 @@ Limitations
   target says so: a ``pa.Schema`` field is nullable unless told
   otherwise, and a contract's ``required`` means "the column must
   exist", so neither is taken as a wish to loosen the column.
-* Each step commits on its own: if a step fails, the earlier steps
-  stay applied and the version is recorded as ``failed``.
+* A block of grouped column steps commits once; every other step
+  commits on its own. If a step fails, the earlier steps stay applied
+  and the version is recorded as ``failed``.
 * ``spec_diff_to_ops`` rejects a partition field that keeps its name
   but changes its source column or transform, and
   ``sort_order_diff_to_ops`` rejects sort fields with a non-identity

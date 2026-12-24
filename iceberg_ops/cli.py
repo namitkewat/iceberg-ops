@@ -846,6 +846,17 @@ def init(ctx, force):
     ),
 )
 @click.option(
+    "--create-table",
+    is_flag=True,
+    default=False,
+    help=(
+        "With --autogenerate, for a --target-table that does not exist yet: write "
+        "a migration that creates it with the whole target schema (and the "
+        "layout's partitioning, sort order and properties) in one commit. The "
+        "downgrade drops the table."
+    ),
+)
+@click.option(
     "--target-table",
     type=str,
     default=None,
@@ -904,6 +915,7 @@ def revision(
     message,
     autogenerate,
     baseline,
+    create_table,
     target_table,
     target_schema_yaml,
     target_layout_yaml,
@@ -930,6 +942,10 @@ def revision(
     raise before any step runs; the command lists them. Always review
     the generated file before running it.
 
+    With --autogenerate --create-table: for a --target-table that does
+    not exist yet, writes a migration that creates it with the whole
+    target schema and layout in one commit, instead of diffing.
+
     With --baseline: loads --target-table and writes a migration that
     creates it as it is now. Use it to adopt a table that already
     exists: generate the baseline, then run stamp so the history
@@ -937,6 +953,9 @@ def revision(
     without the table, migrate creates it from the same file.
     """
     _ensure_utf8_stdio()
+
+    if create_table and not autogenerate:
+        raise click.UsageError("--create-table is only valid with --autogenerate.")
 
     if baseline:
         if autogenerate or target_schema_yaml or target_layout_yaml or target_schema_arrow:
@@ -947,6 +966,22 @@ def revision(
         if rename_hint:
             raise click.UsageError("--rename-hint is only valid with --autogenerate.")
         _do_revision_baseline(ctx, message=message, target_table=target_table)
+        return
+
+    if autogenerate and create_table:
+        if rename_hint:
+            raise click.UsageError(
+                "--rename-hint cannot be combined with --create-table: a new table has "
+                "no columns to rename."
+            )
+        _do_revision_create_table(
+            ctx,
+            message=message,
+            target_table=target_table,
+            target_schema_yaml=target_schema_yaml,
+            target_layout_yaml=target_layout_yaml,
+            target_schema_arrow=target_schema_arrow,
+        )
         return
 
     if autogenerate:
@@ -1145,8 +1180,13 @@ def _load_target_table(ctx, target_table: str | None, option: str):
     try:
         return catalog.load_table(qualified), qualified
     except (NoSuchTableError, NoSuchNamespaceError, ValueError) as exc:
+        hint = (
+            " (to write a migration that creates the table, add --create-table)"
+            if option == "--autogenerate" and not isinstance(exc, ValueError)
+            else ""
+        )
         raise click.UsageError(
-            f"{option}: cannot load --target-table {qualified!r}: {exc}"
+            f"{option}: cannot load --target-table {qualified!r}: {exc}{hint}"
         ) from exc
     finally:
         catalog.close()
@@ -1204,6 +1244,70 @@ def _do_revision_baseline(ctx, *, message: str, target_table: str | None) -> Non
         "Where the table already exists, record the baseline as applied without "
         f"running it: iceberg-ops stamp --target {version}"
     )
+
+
+def _do_revision_create_table(
+    ctx,
+    *,
+    message: str,
+    target_table: str | None,
+    target_schema_yaml: str | None,
+    target_layout_yaml: str | None,
+    target_schema_arrow: str | None,
+) -> None:
+    """Body of ``revision --autogenerate --create-table``."""
+    from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+
+    from iceberg_ops.autogen import write_create_table_revision
+
+    if not target_table:
+        raise click.UsageError("--target-table is required with --autogenerate.")
+    if not ctx.obj.get("namespace"):
+        raise click.UsageError(
+            "--namespace is required with --autogenerate (or set 'namespace' in config)."
+        )
+    target = _resolve_target_schema(
+        yaml_path=target_schema_yaml,
+        arrow_path=target_schema_arrow,
+    )
+    layout = _resolve_target_layout(
+        layout_path=target_layout_yaml, schema_yaml_path=target_schema_yaml
+    )
+
+    # The table must not exist: a create migration does nothing where it
+    # does, so the schema above would silently not apply.
+    qualified = target_table if "." in target_table else f"{ctx.obj['namespace']}.{target_table}"
+    catalog = _catalog_from_ctx(ctx.obj)
+    try:
+        catalog.load_table(qualified)
+    except (NoSuchTableError, NoSuchNamespaceError):
+        pass
+    else:
+        raise click.UsageError(
+            f"--create-table: table {qualified!r} already exists; drop --create-table "
+            "to diff it against the target."
+        )
+    finally:
+        catalog.close()
+
+    version, out_path = _next_revision_or_usage_error(ctx, message)
+    try:
+        write_create_table_revision(
+            version=version,
+            description=message,
+            target=target,
+            target_table=target_table,
+            layout=layout,
+            out_path=out_path,
+        )
+    except (ValueError, TypeError) as exc:
+        raise click.UsageError(f"--create-table: {exc}") from exc
+    except FileExistsError as exc:
+        raise click.ClickException(_revision_exists_message(out_path)) from exc
+
+    _warn_if_qualified(target_table)
+    click.echo(f"Table {qualified} does not exist yet.")
+    click.echo(f"Generated {out_path}: creates the table in one commit. REVIEW BEFORE RUNNING.")
 
 
 def _do_revision_autogenerate(

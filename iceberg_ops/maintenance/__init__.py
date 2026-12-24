@@ -42,11 +42,13 @@ Public API
     ``inspect.data_files()``, which builds one Python dict per file, so
     cost grows with the file count.
 
-Local filesystem only
----------------------
-The compaction and orphan-cleanup helpers support ``file://``
-locations only. Tables on ``s3://`` / ``gs://`` / ``abfs://``
-locations raise :class:`NotImplementedError` with a clear message.
+Storage backends
+----------------
+:func:`compact_small_files_streaming` works on the local filesystem
+and, through the table's ``FileIO``, on object storage (tested against
+the S3 API). :func:`remove_orphan_files` supports ``file://``
+locations only; a table on ``s3://`` / ``gs://`` / ``abfs://`` raises
+:class:`NotImplementedError` before anything is listed or deleted.
 :func:`expire_snapshots` and :func:`table_health_report` only touch
 metadata and work on every backend.
 

@@ -743,6 +743,38 @@ def _parent_path(name: str) -> str:
     return name.rsplit(".", 1)[0] if "." in name else ""
 
 
+def _check_parent_struct(schema: IcebergSchema, col_name: str) -> None:
+    """
+    Raise ``ValueError`` if the parent struct of a dotted *col_name*
+    does not exist in *schema*.
+
+    The element of a list (``"tags.element"``) and the key or value
+    of a map (``"counts.value"``) are accepted too: their parent is
+    the list or map column.
+    """
+    if "." not in col_name:
+        return
+    parent_path, leaf = col_name.rsplit(".", 1)
+    try:
+        parent_field = schema.find_field(parent_path)
+    except ValueError:
+        raise ValueError(
+            f"Parent struct '{parent_path}' does not exist in the schema. "
+            f"Cannot operate on nested field '{col_name}'."
+        ) from None
+    parent_type = parent_field.field_type
+    if (isinstance(parent_type, ice_types.ListType) and leaf == "element") or (
+        isinstance(parent_type, ice_types.MapType) and leaf in ("key", "value")
+    ):
+        return
+    if not hasattr(parent_field.field_type, "fields"):
+        raise ValueError(
+            f"Field '{parent_path}' is not a struct type "
+            f"({parent_field.field_type}). Cannot operate on nested "
+            f"field '{col_name}'."
+        )
+
+
 class SchemaEvolutionHelper:
     """
     Safe, idempotent schema-evolution wrapper around a PyIceberg ``Table``.
@@ -841,34 +873,13 @@ class SchemaEvolutionHelper:
     def _validate_parent_exists(self, col_name: str) -> None:
         """
         Raise ``ValueError`` if the parent struct of a dotted *col_name*
-        does not exist in the current schema.
-
-        The element of a list (``"tags.element"``) and the key or value
-        of a map (``"counts.value"``) are accepted too: their parent is
-        the list or map column.
+        does not exist in the current schema; see
+        :func:`_check_parent_struct`.
         """
         if "." not in col_name:
             return
-        parent_path, leaf = col_name.rsplit(".", 1)
         self.table.refresh()
-        try:
-            parent_field = self.table.schema().find_field(parent_path)
-        except ValueError:
-            raise ValueError(
-                f"Parent struct '{parent_path}' does not exist in the schema. "
-                f"Cannot operate on nested field '{col_name}'."
-            ) from None
-        parent_type = parent_field.field_type
-        if (isinstance(parent_type, ice_types.ListType) and leaf == "element") or (
-            isinstance(parent_type, ice_types.MapType) and leaf in ("key", "value")
-        ):
-            return
-        if not hasattr(parent_field.field_type, "fields"):
-            raise ValueError(
-                f"Field '{parent_path}' is not a struct type "
-                f"({parent_field.field_type}). Cannot operate on nested "
-                f"field '{col_name}'."
-            )
+        _check_parent_struct(self.table.schema(), col_name)
 
     def _warn_if_in_spec_or_sort(self, old_name: str, new_name: str) -> None:
         """
@@ -1376,3 +1387,235 @@ class SchemaEvolutionHelper:
 
         if contract:
             contract.enforce(self.table)
+
+
+class ColumnChanges:
+    """
+    Several column changes on one table, committed together.
+
+    Each method checks its change against the schema the table had when
+    this object was created and stages it; :meth:`commit` then writes
+    every staged change in a single ``update_schema()`` commit. On
+    object storage that is one metadata write for the whole set instead
+    of one per column, and the set is applied as a whole or not at all.
+
+    Every method is idempotent the way the single-step helpers are: a
+    column that already has the requested state stages nothing, so a
+    block that is run again commits nothing.
+
+    A block may change each column once. Two changes that touch the
+    same column, or a column and a field inside it, raise
+    :class:`ValueError`; put them in separate blocks. Renames are not
+    offered here because a rename cannot share a commit with an add of
+    the old name; use :meth:`SchemaEvolutionHelper.enforce_rename`.
+
+    Parameters
+    ----------
+    table : Table
+        The table to change. It is refreshed once, here.
+    """
+
+    def __init__(self, table: Table) -> None:
+        table.refresh()
+        self.table = table
+        self._schema = table.schema()
+        self._staged: list[tuple[str, str, dict[str, object]]] = []
+        self._touched: list[str] = []
+        self._log = logging.getLogger(f"{__name__}.{'.'.join(table.name())}")
+
+    def __len__(self) -> int:
+        """Return the number of staged changes."""
+        return len(self._staged)
+
+    def _claim(self, name: str) -> None:
+        """Record that this block changes *name*; refuse an overlapping change."""
+        for seen in self._touched:
+            if seen == name or seen.startswith(name + ".") or name.startswith(seen + "."):
+                raise ValueError(
+                    f"Column '{name}' overlaps '{seen}', which this block already changes; "
+                    "put the two changes in separate blocks."
+                )
+        self._touched.append(name)
+
+    def _find(self, name: str) -> ice_types.NestedField | None:
+        """Return the field *name* of the starting schema, or ``None``."""
+        try:
+            return self._schema.find_field(name)
+        except ValueError:
+            return None
+
+    def _require(self, name: str) -> ice_types.NestedField:
+        """Return the field *name* of the starting schema; raise if it is missing."""
+        found = self._find(name)
+        if found is None:
+            raise ValueError(f"Column '{name}' does not exist in {'.'.join(self.table.name())}.")
+        return found
+
+    def enforce_column(
+        self,
+        name: str,
+        field_type: ice_types.IcebergType | pa.DataType,
+        *,
+        doc: str | None = None,
+    ) -> None:
+        """
+        Ensure *name* exists with *field_type*.
+
+        A missing column is added as optional. A column of an
+        equivalent type is left alone, apart from a changed *doc*. A
+        promotion the Iceberg spec allows (``int`` to ``long``,
+        ``float`` to ``double``, wider decimal precision at the same
+        scale) is applied in place.
+
+        Parameters
+        ----------
+        name : str
+            Column name. Dotted paths target fields inside a struct
+            that already exists.
+        field_type : ice_types.IcebergType or pa.DataType
+            The intended type. A primitive PyArrow type is translated
+            to its Iceberg equivalent.
+        doc : str, optional
+            Description stored in the schema.
+
+        Raises
+        ------
+        pyiceberg.exceptions.ValidationError
+            If the column exists with an incompatible type. Nothing is
+            archived here; use
+            :meth:`SchemaEvolutionHelper.enforce_column` with
+            ``legacy_archival=True`` for that.
+        ValueError
+            If the parent struct of a dotted *name* does not exist, the
+            type does not fit the table's format version, a PyArrow
+            *field_type* has no Iceberg equivalent, or the block
+            already changes this column.
+        """
+        if isinstance(field_type, pa.DataType):
+            from iceberg_ops.core.types import arrow_type_to_iceberg
+
+            field_type = arrow_type_to_iceberg(field_type)
+        check_type_fits_format_version(self.table, name, field_type)
+        _check_parent_struct(self._schema, name)
+        self._claim(name)
+
+        existing = self._find(name)
+        if existing is None:
+            self._staged.append(("add", name, {"field_type": field_type, "doc": doc}))
+        elif _types_equivalent(existing.field_type, field_type):
+            if doc is not None and doc != existing.doc:
+                self._staged.append(("update", name, {"doc": doc}))
+        elif _can_promote(existing.field_type, field_type):
+            self._staged.append(("update", name, {"field_type": field_type, "doc": doc}))
+        else:
+            from pyiceberg.exceptions import ValidationError
+
+            raise ValidationError(
+                f"Cannot change column type: {name}: {existing.field_type} -> {field_type}. "
+                "Nested types cannot change in place; evolve sub-fields with dotted paths."
+            )
+
+    def delete_column_if_exists(self, name: str) -> None:
+        """
+        Drop *name*; a column that is already gone stages nothing.
+
+        Parameters
+        ----------
+        name : str
+            Column name. Dotted paths target fields inside a struct.
+
+        Raises
+        ------
+        ValueError
+            If the block already changes this column.
+        """
+        self._claim(name)
+        if self._find(name) is not None:
+            self._staged.append(("delete", name, {}))
+
+    def make_column_optional(self, name: str) -> None:
+        """
+        Make a required column accept nulls; an optional one stages nothing.
+
+        Parameters
+        ----------
+        name : str
+            Column name. Dotted paths target fields inside a struct.
+
+        Raises
+        ------
+        ValueError
+            If the column does not exist, is one of the table's
+            identifier fields, or the block already changes it.
+        """
+        existing = self._require(name)
+        self._claim(name)
+        if not existing.required:
+            return
+        if existing.field_id in self._schema.identifier_field_ids:
+            raise ValueError(
+                f"Column '{name}' of {'.'.join(self.table.name())} is an identifier "
+                "field and must stay required; remove it from the identifier fields first"
+            )
+        self._staged.append(("optional", name, {}))
+
+    def set_column_doc(self, name: str, doc: str) -> None:
+        """
+        Set the description of *name*; an unchanged doc stages nothing.
+
+        Parameters
+        ----------
+        name : str
+            Column name. Dotted paths target fields inside a struct.
+        doc : str
+            The description. An empty string clears it.
+
+        Raises
+        ------
+        ValueError
+            If the column does not exist, or the block already changes
+            it.
+        """
+        existing = self._require(name)
+        self._claim(name)
+        if (existing.doc or "") != doc:
+            self._staged.append(("update", name, {"doc": doc}))
+
+    def commit(self) -> int:
+        """
+        Write every staged change in one commit.
+
+        Returns
+        -------
+        int
+            The number of changes committed; ``0`` when nothing was
+            staged, in which case nothing is written.
+
+        Raises
+        ------
+        pyiceberg.exceptions.CommitFailedException
+            If the catalog rejects the commit. No change is applied.
+        """
+        if not self._staged:
+            self._log.info("Column changes: nothing to commit.")
+            return 0
+        with self.table.update_schema() as upd:
+            for action, name, args in self._staged:
+                if action == "add":
+                    upd.add_column(
+                        SchemaEvolutionHelper._add_column_path(name),
+                        args["field_type"],  # type: ignore[arg-type]
+                        doc=args["doc"],  # type: ignore[arg-type]
+                    )
+                elif action == "update":
+                    upd.update_column(name, **args)  # type: ignore[arg-type]
+                elif action == "delete":
+                    upd.delete_column(name)
+                else:
+                    upd.make_column_optional(name)
+        count = len(self._staged)
+        self._staged.clear()
+        self._touched.clear()
+        self._schema = self.table.schema()
+        self._log.info("Committed %d column change(s) in one commit.", count)
+        return count

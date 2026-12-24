@@ -37,6 +37,8 @@ Conventions
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -50,7 +52,7 @@ if TYPE_CHECKING:
     from pyiceberg.table import Table
     from pyiceberg.table.sorting import SortOrder
 
-    from iceberg_ops.core.schema import SchemaContract, SchemaEvolutionHelper
+    from iceberg_ops.core.schema import ColumnChanges, SchemaContract, SchemaEvolutionHelper
 
 logger = logging.getLogger(__name__)
 
@@ -739,6 +741,62 @@ class MigrationContext:
             else:
                 upd.move_first(column_name)
         logger.info("Moved column '%s' of '%s'.", column_name, self.qualified(identifier))
+
+    @contextmanager
+    def alter_columns(self, identifier: str) -> Iterator[ColumnChanges]:
+        """
+        Change several columns of one table in a single commit.
+
+        Use it as a ``with`` block. The calls inside are staged and
+        written together when the block ends, so a table on object
+        storage gets one metadata write for the whole set instead of
+        one per column, and the set is applied as a whole or not at
+        all::
+
+            with ctx.alter_columns("orders") as cols:
+                cols.enforce_column("status", StringType())
+                cols.enforce_column("amount", DoubleType())
+                cols.delete_column_if_exists("legacy_flag")
+
+        The block offers ``enforce_column``, ``delete_column_if_exists``,
+        ``make_column_optional`` and ``set_column_doc``; each is
+        idempotent, so a block that is run again commits nothing. A
+        block may change each column once, and it has no rename: a
+        rename cannot share a commit with an add of the old name, so
+        call :meth:`enforce_rename` outside the block. If the block
+        raises, nothing is committed.
+
+        Parameters
+        ----------
+        identifier : str
+            Table name — relative or qualified.
+
+        Yields
+        ------
+        ColumnChanges
+            The object the changes are staged on; see
+            :class:`iceberg_ops.core.schema.ColumnChanges`.
+
+        Raises
+        ------
+        NoSuchTableError
+            If the table does not exist.
+        ValueError
+            If two calls in the block touch the same column, or a call
+            names a column that cannot be changed that way.
+        pyiceberg.exceptions.ValidationError
+            If ``enforce_column`` meets an incompatible type.
+        """
+        from iceberg_ops.core.schema import ColumnChanges
+
+        changes = ColumnChanges(self.load_table(identifier))
+        yield changes
+        count = changes.commit()
+        logger.info(
+            "Applied %d column change(s) to '%s' in one commit.",
+            count,
+            self.qualified(identifier),
+        )
 
     # ------------------------------------------------------------------
     # Table lifecycle

@@ -124,6 +124,8 @@ mypy settings live in `pyproject.toml`.
 - HTTP services are stubbed, not called: pass
   `iceberg_ops.testing.FakeSession` as the session of the Polaris client and
   assert on its recorded calls.
+- Object storage is tested against a `moto` S3 server started by the
+  test module (`tests/test_maintenance_s3.py`), never a real bucket.
 - Crash and resume paths are tested with small wrappers that raise after N
   calls, not by killing processes.
 - Use `pytest.raises(SomeSpecificError)`, never `pytest.raises(Exception)`.

@@ -21,18 +21,36 @@ not bounded by ``target_size_mb``.
 
 Scope
 -----
-A basic helper for self-managed tables on the local filesystem
+A basic helper for self-managed tables. On the local filesystem
 (``file://`` URIs and plain paths, including Windows drive-letter
-paths; other schemes raise :class:`NotImplementedError`).
-Delete files and v3 deletion vectors are out of scope.
+paths) the compacted files are written with the operating system's
+file calls. On any other location (``s3://`` and the other schemes the
+table's ``FileIO`` can write) they are uploaded through
+``table.io``, one file at a time, and a failed upload or delete is
+retried with exponential backoff. Remote compaction is tested against
+the S3 API only. Delete files and v3 deletion vectors are out of scope.
+
+Object stores
+-------------
+* The swap is still one catalog commit; nothing relies on conditional
+  writes of the object store. Compacted files get unique names, so an
+  upload never overwrites an existing object.
+* Uploads are sequential. PyIceberg reads the source files with its
+  own thread pool; set ``PYICEBERG_MAX_WORKERS`` (or ``max-workers`` in
+  ``.pyiceberg.yaml``) to a small number on a store that throttles
+  parallel requests (``503 SlowDown``).
+* The old data files stay in the bucket until their snapshots are
+  expired and the files are removed; compaction never deletes a data
+  file the table references.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote_plus, urlparse
@@ -41,6 +59,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from pyiceberg.exceptions import CommitFailedException, ValidationException
 from pyiceberg.expressions import AlwaysTrue, And, BooleanExpression, EqualTo, IsNull
+from pyiceberg.io import FileIO
 from pyiceberg.table import Table
 from pyiceberg.transforms import IdentityTransform
 
@@ -274,6 +293,104 @@ def _flush_buffer(
     return int(table.num_rows)
 
 
+def _is_local_location(location: str) -> bool:
+    """Whether *location* is on the local filesystem (a path or a ``file://`` URI)."""
+    return _is_drive_path(location) or urlparse(location).scheme in ("", "file")
+
+
+# Storage errors a retry cannot fix.
+_NOT_TRANSIENT = (FileNotFoundError, PermissionError, IsADirectoryError, NotADirectoryError)
+
+# Longest wait between two attempts of one storage call.
+_MAX_RETRY_DELAY_SECONDS = 60.0
+
+
+def _with_retries[T](action: Callable[[], T], *, what: str, retries: int, delay: float) -> T:
+    """Run *action*; retry a failed storage call with exponential backoff.
+
+    Object stores answer overload with errors such as ``503 SlowDown``,
+    which reach Python as :class:`OSError`. The wait doubles after each
+    failed attempt (*delay*, ``2 * delay``, ...) up to one minute. A
+    missing file or a permission error is raised at once.
+
+    Parameters
+    ----------
+    action : callable
+        The storage call. It must be safe to run again after a failure.
+    what : str
+        Description for the log line.
+    retries : int
+        Retries after the first attempt.
+    delay : float
+        Seconds to wait before the first retry.
+
+    Returns
+    -------
+    object
+        Whatever *action* returns.
+
+    Raises
+    ------
+    OSError
+        The last error, once the retries are used up.
+    """
+    attempt = 0
+    while True:
+        try:
+            return action()
+        except _NOT_TRANSIENT:
+            raise
+        except OSError as exc:
+            if attempt >= retries:
+                raise
+            wait = min(delay * (2**attempt), _MAX_RETRY_DELAY_SECONDS)
+            attempt += 1
+            logger.warning(
+                "%s failed (%s); retry %d of %d in %.1f s.", what, exc, attempt, retries, wait
+            )
+            time.sleep(wait)
+
+
+def _upload_parquet(io: FileIO, uri: str, table: pa.Table) -> None:
+    """Write *table* to *uri* as one Parquet object through *io*.
+
+    The object appears when the stream closes. ``overwrite=True`` skips
+    the existence check: the names are unique, and a retried upload
+    must be able to replace what a failed attempt left.
+    """
+    with io.new_output(uri).create(overwrite=True) as stream:
+        pq.write_table(table, stream)
+
+
+def _stage_buffer(
+    buffer: list[pa.RecordBatch],
+    *,
+    sort_keys: list[tuple[str, str]] | None,
+    local_path: str | None,
+    uri: str,
+    io: FileIO,
+    retries: int,
+    delay: float,
+) -> None:
+    """Write *buffer* as one staged Parquet file.
+
+    With *local_path* the file is written there; otherwise it is
+    uploaded to *uri* through *io*, with retries.
+    """
+    if local_path is not None:
+        _flush_buffer(buffer, output_path=local_path, sort_keys=sort_keys)
+        return
+    table = pa.Table.from_batches(buffer)
+    if sort_keys:
+        table = table.sort_by(sort_keys)
+    _with_retries(
+        lambda: _upload_parquet(io, uri, table),
+        what=f"Upload of {uri}",
+        retries=retries,
+        delay=delay,
+    )
+
+
 _COMPACTED_PREFIX = "_iceberg_ops_compacted_"
 
 
@@ -291,6 +408,30 @@ def _remove_staged_files(paths: list[str]) -> None:
             logger.debug("Failed to clean up staged file %s: %s", p, exc)
 
 
+def _remove_staged_objects(io: FileIO, uris: list[str], *, retries: int, delay: float) -> None:
+    """Best-effort removal of staged objects that were never committed.
+
+    An object that cannot be removed is logged and left; it is not
+    referenced by the table.
+    """
+    for uri in uris:
+        try:
+            _with_retries(
+                lambda uri=uri: io.delete(uri),  # type: ignore[misc]
+                what=f"Delete of {uri}",
+                retries=retries,
+                delay=delay,
+            )
+        except FileNotFoundError:
+            continue  # the upload never produced the object
+        except Exception as exc:
+            logger.warning(
+                "Could not remove staged file %s (%s); it is not referenced by the table.",
+                uri,
+                exc,
+            )
+
+
 def compact_small_files_streaming(
     table: Table,
     *,
@@ -299,6 +440,8 @@ def compact_small_files_streaming(
     max_table_size_bytes: int | None = None,
     sort_by_iceberg_order: bool = True,
     dry_run: bool = False,
+    io_retries: int = 5,
+    io_retry_delay: float = 1.0,
 ) -> CompactionResult:
     """
     Partition-aware compaction of small data files.
@@ -307,7 +450,9 @@ def compact_small_files_streaming(
     ``RecordBatchReader``, writes pre-staged Parquet files (one per
     ``target_size_mb`` of in-memory Arrow data, so usually smaller than
     that on disk once compressed), then swaps them in with a single
-    PyIceberg transaction.
+    PyIceberg transaction. On a local table the files are written to
+    disk; on any other location (``s3://`` ...) they are uploaded
+    through ``table.io``, one at a time.
 
     Algorithm
     ---------
@@ -374,6 +519,13 @@ def compact_small_files_streaming(
     dry_run : bool, optional
         If True, report what would happen without writing or
         committing. Default ``False``.
+    io_retries : int, optional
+        For a table that is not on the local filesystem: how often a
+        failed upload or delete of a staged file is tried again.
+        Default ``5``.
+    io_retry_delay : float, optional
+        Seconds to wait before the first retry; the wait doubles after
+        each failed attempt, up to one minute. Default ``1.0``.
 
     Returns
     -------
@@ -383,15 +535,17 @@ def compact_small_files_streaming(
     Raises
     ------
     ValueError
-        If ``target_size_mb`` is not positive, or a staging directory
-        would resolve outside ``<table.location>/data`` (staged files
-        are removed).
+        If ``target_size_mb`` is not positive, ``io_retries`` or
+        ``io_retry_delay`` is negative, or a staging directory would
+        resolve outside ``<table.location>/data`` (staged files are
+        removed).
     RuntimeError
         If ``max_table_size_bytes`` is set and exceeded.
     NotImplementedError
-        If the table's location uses a non-local scheme (``s3://``
-        etc). Plain paths, including Windows drive-letter paths, are
-        local.
+        If the table has delete files or deletion vectors.
+    OSError
+        If an upload to object storage still fails after
+        ``io_retries`` retries (staged files are removed).
     pyiceberg.exceptions.CommitFailedException
         If the catalog rejects the commit (staged files are removed).
     pyiceberg.exceptions.ValidationException
@@ -416,19 +570,26 @@ def compact_small_files_streaming(
     Peak memory is not bounded by ``target_size_mb``: PyIceberg's batch
     reader decodes whole source files (apache/iceberg-python#2407), so
     memory grows with the number and size of files per partition.
+
+    On object storage the swap is still one catalog commit, and the
+    compacted files get unique names, so nothing depends on conditional
+    writes. Uploads are sequential; PyIceberg reads the source files
+    with its own thread pool, which ``PYICEBERG_MAX_WORKERS`` limits on
+    a store that throttles parallel requests. Remote compaction is
+    tested against the S3 API only.
     """
     if target_size_mb <= 0:
         raise ValueError(f"target_size_mb must be positive, got {target_size_mb!r}")
+    if io_retries < 0:
+        raise ValueError(f"io_retries must be >= 0, got {io_retries!r}")
+    if io_retry_delay < 0:
+        raise ValueError(f"io_retry_delay must be >= 0, got {io_retry_delay!r}")
 
     table.refresh()
 
     location = table.location()
-    parsed = urlparse(location)
-    if not _is_drive_path(location) and parsed.scheme not in ("", "file"):
-        raise NotImplementedError(
-            f"Streaming compaction for '{parsed.scheme}://' is not yet supported. "
-            f"Only local filesystems (file://) are currently implemented."
-        )
+    remote = not _is_local_location(location)
+    io = table.io
 
     delete_files = table.inspect.delete_files().num_rows
     if delete_files:
@@ -533,12 +694,38 @@ def compact_small_files_streaming(
 
     # Stage Parquet files. Track them so we can clean up on failure.
     job_uuid = uuid.uuid4().hex[:12]
-    table_root_local = _file_uri_to_local_path(location)
-    data_root_real = os.path.realpath(os.path.join(table_root_local, "data"))
+    table_root_local = "" if remote else _file_uri_to_local_path(location)
+    data_root_real = "" if remote else os.path.realpath(os.path.join(table_root_local, "data"))
     base_uri = location.rstrip("/")
     staged_local_paths: list[str] = []
     staged_uris: list[str] = []
     overwrite_filters: list[BooleanExpression] = []
+
+    def remove_staged() -> None:
+        if remote:
+            _remove_staged_objects(io, staged_uris, retries=io_retries, delay=io_retry_delay)
+        else:
+            _remove_staged_files(staged_local_paths)
+
+    def stage(
+        batches: list[pa.RecordBatch], suffix: str, local_dir: str | None, uri_dir: str
+    ) -> None:
+        fname = f"{_COMPACTED_PREFIX}{suffix}.parquet"
+        local_path = os.path.join(local_dir, fname) if local_dir is not None else None
+        # Recorded before the write, so a file that a failed write
+        # leaves behind is cleaned up too.
+        if local_path is not None:
+            staged_local_paths.append(local_path)
+        staged_uris.append(f"{uri_dir}/{fname}")
+        _stage_buffer(
+            batches,
+            sort_keys=sort_keys,
+            local_path=local_path,
+            uri=staged_uris[-1],
+            io=io,
+            retries=io_retries,
+            delay=io_retry_delay,
+        )
 
     try:
         for part_idx, (_key, _files) in enumerate(qualifying):
@@ -551,24 +738,30 @@ def compact_small_files_streaming(
             overwrite_filters.append(partition_filter)
             partition_dir = _partition_dir_segment(sample_partition, spec_fields)  # type: ignore[arg-type]
 
-            local_dir = (
-                os.path.join(table_root_local, "data", *partition_dir.split("/"))
-                if partition_dir
-                else os.path.join(table_root_local, "data")
-            )
-            try:
-                inside = (
-                    os.path.commonpath([data_root_real, os.path.realpath(local_dir)])
-                    == data_root_real
+            # An object key has no links to follow, and every segment of
+            # partition_dir is escaped, so a remote key stays under
+            # <location>/data. A local directory is checked for escapes.
+            local_dir: str | None = None
+            if not remote:
+                local_dir = (
+                    os.path.join(table_root_local, "data", *partition_dir.split("/"))
+                    if partition_dir
+                    else os.path.join(table_root_local, "data")
                 )
-            except ValueError:  # different drives on Windows
-                inside = False
-            if not inside:
-                raise ValueError(
-                    f"Refusing to stage compacted files for partition {sample_partition!r}: "
-                    "the staging directory resolves outside the table's data directory."
-                )
-            os.makedirs(local_dir, exist_ok=True)
+                try:
+                    inside = (
+                        os.path.commonpath([data_root_real, os.path.realpath(local_dir)])
+                        == data_root_real
+                    )
+                except ValueError:  # different drives on Windows
+                    inside = False
+                if not inside:
+                    raise ValueError(
+                        f"Refusing to stage compacted files for partition "
+                        f"{sample_partition!r}: the staging directory resolves outside "
+                        "the table's data directory."
+                    )
+                os.makedirs(local_dir, exist_ok=True)
             uri_dir = f"{base_uri}/data/{partition_dir}" if partition_dir else f"{base_uri}/data"
 
             reader = table.scan(row_filter=partition_filter).to_arrow_batch_reader()
@@ -581,21 +774,13 @@ def compact_small_files_streaming(
                 buffer.append(batch)
                 buffer_bytes += batch.nbytes
                 if buffer_bytes >= threshold_bytes:
-                    fname = f"{_COMPACTED_PREFIX}{job_uuid}_{part_idx}_{seq}.parquet"
-                    local_path = os.path.join(local_dir, fname)
-                    _flush_buffer(buffer, output_path=local_path, sort_keys=sort_keys)
-                    staged_local_paths.append(local_path)
-                    staged_uris.append(f"{uri_dir}/{fname}")
+                    stage(buffer, f"{job_uuid}_{part_idx}_{seq}", local_dir, uri_dir)
                     buffer.clear()
                     buffer_bytes = 0
                     seq += 1
 
             if buffer:
-                fname = f"{_COMPACTED_PREFIX}{job_uuid}_{part_idx}_{seq}.parquet"
-                local_path = os.path.join(local_dir, fname)
-                _flush_buffer(buffer, output_path=local_path, sort_keys=sort_keys)
-                staged_local_paths.append(local_path)
-                staged_uris.append(f"{uri_dir}/{fname}")
+                stage(buffer, f"{job_uuid}_{part_idx}_{seq}", local_dir, uri_dir)
 
         if not staged_uris:
             # Edge case: every qualifying partition was empty after the
@@ -625,14 +810,14 @@ def compact_small_files_streaming(
 
     except Exception:
         # Nothing was committed, so the staged files are unreferenced.
-        _remove_staged_files(staged_local_paths)
+        remove_staged()
         raise
 
     try:
         tx.commit_transaction()
     except (CommitFailedException, ValidationException):
         # The catalog definitively rejected the commit.
-        _remove_staged_files(staged_local_paths)
+        remove_staged()
         raise
     except Exception:
         # Unknown outcome (e.g. CommitStateUnknownException, timeout):
@@ -643,7 +828,7 @@ def compact_small_files_streaming(
             "commit may have landed. Refresh and verify; if it did not land, "
             "remove_orphan_files reclaims them after older_than_hours.",
             table.name(),
-            len(staged_local_paths),
+            len(staged_uris),
         )
         raise
 

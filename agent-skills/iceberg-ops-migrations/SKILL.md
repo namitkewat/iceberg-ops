@@ -2,7 +2,7 @@
 name: iceberg-ops-migrations
 description: Write, review and run versioned schema migrations for Apache Iceberg tables with the iceberg-ops CLI and Python API. Use when a project has an iceberg-ops.yaml file or a migrations/ directory of NNNN_*.py files built on iceberg_ops.migration, or when asked to create an Iceberg table, add, rename, retype or drop columns, change partitioning, sort order or table properties, autogenerate a migration from a target schema, or apply, roll back, stamp or inspect Iceberg migrations.
 license: MIT
-compatibility: Python 3.12+, iceberg-ops 0.1.x (PyIceberg >=0.12.0,<0.13). The CLI command is iceberg-ops.
+compatibility: Python 3.12+, iceberg-ops 0.7.x (PyIceberg >=0.12.0,<0.13). The CLI command is iceberg-ops.
 ---
 
 # iceberg-ops schema migrations
@@ -61,7 +61,7 @@ runner.migrate()
 ```
 
 `MigrationRunner` also has `status()`, `history()`, `rollback(steps=1,
-target=None)` and `stamp(target=None)`.
+target=None)`, `stamp(target=None)`, `drift()` and `repair()`.
 
 ## Write a migration
 
@@ -98,6 +98,9 @@ class Migration(BaseMigration):
             ),
         )
         ctx.enforce_column("orders", "status", StringType())
+        with ctx.alter_columns("orders") as cols:  # one commit for the block
+            cols.enforce_column("channel", StringType())
+            cols.enforce_column("note", StringType(), doc="free text")
 
     def downgrade(self, ctx: MigrationContext) -> None:
         ctx.drop_table_if_exists("orders")
@@ -134,6 +137,7 @@ Rules for migration files:
 | `enforce_rename(name, old, new, legacy_archival=False)` | Idempotent rename; no-op if already renamed. If both columns exist it raises, unless `legacy_archival=True`, which archives the existing `new` as `<new>__legacy_N` first |
 | `delete_column(name, column)` | Metadata-only drop; raises if the column is missing; re-adding the name later creates a new, empty column |
 | `delete_column_if_exists(name, column)` | Idempotent drop: a column that is already gone is skipped. Prefer it in `upgrade()` |
+| `with alter_columns(name) as cols:` | Several column changes in one commit: `cols.enforce_column`, `cols.delete_column_if_exists`, `cols.make_column_optional`, `cols.set_column_doc`. All apply or none; each column once; no rename inside |
 | `make_column_optional(name, column)` | Idempotent: a required column accepts nulls. No way back, so the `downgrade()` raises |
 | `set_column_doc(name, column, doc)` | Idempotent: set a column's description (any type); `""` clears it |
 | `set_identifier_fields(name, *columns)` | Declare the row-identity columns (required columns only); no columns clears them |
@@ -145,6 +149,8 @@ Rules for migration files:
 | `replace_sort_order(name, sort_fields=[(column, "asc" or "desc")])` | Replace the sort order; empty clears it |
 | `set_table_properties(name, {key: value})` / `unset_table_properties(name, [key])` | Change table properties in one commit |
 | `set_compaction_target_size(name, target_mb)` | Set `write.target-file-size-bytes` |
+| `set_snapshot_retention(name, min_snapshots=None, max_age_hours=None)` | Set the snapshot-retention properties that `expire_snapshots` and engines read |
+| `set_clustering_keys(name, columns, direction="asc")` | Sort the table by these columns (a shortcut for `replace_sort_order`) |
 | `load_table(name)`, `qualified(name)` | Escape hatches to the PyIceberg `Table` and the full identifier |
 
 Column names may be dotted paths for fields inside a column:
@@ -153,6 +159,12 @@ a list's struct element, `"tags.element"` and `"counts.value"` for a list
 element and a map value. `BaseMigration` also offers optional `pre_upgrade`, `post_upgrade`,
 `pre_downgrade` and `post_downgrade` hooks; an exception in `pre_upgrade`
 stops the migration and records it as failed.
+
+On object storage every helper call is at least one metadata write, so
+change several columns with one `alter_columns` block rather than one
+call per column (as in the example above), and create a table with its
+full schema in the `create_table_if_not_exists` call rather than adding
+columns after it.
 
 ## Autogenerate a migration
 
@@ -180,6 +192,14 @@ iceberg-ops revision --autogenerate -m "add status" \
 - A generated migration that drops a column or a nested field declares
   `risk = "destructive"`; `migrate` refuses it without
   `--allow-destructive`.
+- Adjacent column steps are written as one `with ctx.alter_columns(...)`
+  block, which commits once.
+- The table must exist. For a table that does not exist yet add
+  `--create-table`: the file then creates it with the whole schema and
+  layout in one commit, and its downgrade drops the table.
+- To adopt a table created outside iceberg-ops, use
+  `iceberg-ops revision --baseline -m baseline --target-table orders`
+  and record the file with `stamp`.
 - Needs the catalog and namespace, and an existing migrations directory.
 
 ## Run and inspect
@@ -193,11 +213,15 @@ iceberg-ops revision --autogenerate -m "add status" \
 | `iceberg-ops history` | Recorded history rows for the namespace |
 | `iceberg-ops rollback [--steps N] [--target V]` | Run `downgrade()` newest first; default one step; `--target V` undoes everything after V |
 | `iceberg-ops stamp [--target V]` | Record migrations as applied without running them |
+| `iceberg-ops check [--allow-pending] [--drift]` | Exit 1 when a migration is pending or failed, an applied file changed, or (with `--drift`) a table no longer matches what was recorded after its last migration |
+| `iceberg-ops repair --checksums` / `--accept-drift` / `--release-claims` | Accept an edited applied file, a changed table, or free a dead run's claim. Each is the user's decision; see the safety rules |
 
 - A failing `upgrade()` is recorded as failed, the run stops, and
   `migrate` exits 1. Fix the file and run `migrate` again.
 - A `downgrade()` that raises stops `rollback` with exit 1 and leaves that
   version applied.
+- `rollback` and `stamp` take `--dry-run`, which prints what would
+  happen and writes nothing.
 - `status`, `current`, `history` and `plan` print and exit 0 even when a
   migration is recorded as failed; read their output rather than relying
   on the exit code.
@@ -239,7 +263,9 @@ iceberg-ops revision --autogenerate -m "add status" \
    helpers (`remove_orphan_files`, `expire_snapshots`,
    `compact_small_files_streaming`) with `dry_run=True` explicitly before a
    real run, and use `--dry-run` with `iceberg-ops migrate-data` and
-   `iceberg-ops run-policies`. Compaction and orphan removal support local
-   filesystems only, and `run-policies` is experimental.
+   `iceberg-ops run-policies`. Compaction also works on object storage
+   (tested against the S3 API); orphan removal supports local
+   filesystems only and refuses other locations. `run-policies` is
+   experimental.
 7. Keep credentials out of migration files, config files committed to git,
    and command lines that end up in shell history or CI logs.
